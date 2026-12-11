@@ -60,7 +60,9 @@ fn wasm(name: &str) -> PathBuf {
 }
 
 fn supervisor() -> Supervisor {
-    Supervisor::new(Sandbox::new(SandboxConfig::default()).unwrap())
+    let supervisor = Supervisor::new(Sandbox::new(SandboxConfig::default()).unwrap());
+    supervisor.set_trace_enabled(true);
+    supervisor
 }
 
 async fn spawn(sup: &Supervisor, id: &str, guest: &str) {

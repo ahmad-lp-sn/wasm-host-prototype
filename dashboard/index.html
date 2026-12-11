@@ -43,6 +43,8 @@
     .wide { grid-column: span 12; }
     .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: .8rem; }
+    .fields .checkbox { grid-column: 1 / -1; flex-direction: row; align-items: center; }
+    .fields .checkbox input { width: auto; margin: 0; }
     input, select {
       width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px;
       background: #0d1728; color: var(--text); font: inherit; outline: none;
@@ -127,6 +129,7 @@
           <label>Restart attempts per guest<input name="max_restarts_per_guest" type="number" min="0" max="100" value="3" required></label>
           <label>Epoch interval (ms)<input name="epoch_interval_ms" type="number" min="1" max="1000" value="10" required></label>
           <label>Guest call timeout (ms)<input name="call_timeout_ms" type="number" min="10" max="60000" value="5000" required></label>
+          <label class="checkbox"><input name="message_trace_enabled" type="checkbox"> Retain recent message trace (up to 8 MiB)</label>
         </div>
         <p class="hint">Each module originates a signal for every configured trip; every signal visits every other module once and returns to its origin. Set auto-stop to 0 to run until Stop. Killed or unhealthy guests are restarted up to the retry limit.</p>
         <div class="actions">
@@ -411,6 +414,7 @@
     for (const input of form.querySelectorAll('input[type="number"]')) {
       config[input.name] = input.valueAsNumber;
     }
+    config.message_trace_enabled = form.elements.namedItem("message_trace_enabled").checked;
     try {
       const response = await fetch("/api/start", {
         method: "POST",

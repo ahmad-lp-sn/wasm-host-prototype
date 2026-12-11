@@ -53,6 +53,8 @@ struct RunConfig {
     health_check_interval_secs: u64,
     #[serde(default = "default_max_restarts_per_guest")]
     max_restarts_per_guest: u32,
+    #[serde(default)]
+    message_trace_enabled: bool,
     exchange_interval_ms: u64,
     sample_interval_ms: u64,
     auto_stop_minutes: u64,
@@ -71,6 +73,7 @@ impl Default for RunConfig {
             round_trips: default_round_trips(),
             health_check_interval_secs: default_health_check_interval_secs(),
             max_restarts_per_guest: default_max_restarts_per_guest(),
+            message_trace_enabled: false,
             exchange_interval_ms: 100,
             sample_interval_ms: 1000,
             auto_stop_minutes: 0,
@@ -679,6 +682,7 @@ async fn run_workload(
     };
     let sandbox = Sandbox::new(sandbox_config)?;
     let supervisor = Arc::new(Supervisor::new(sandbox));
+    supervisor.set_trace_enabled(config.message_trace_enabled);
     let module_ids = signal::module_ids(config.module_count)?;
     for module_id in &module_ids {
         let path = state.wasm_dir.join("guest_signal.wasm");
@@ -1219,6 +1223,7 @@ mod tests {
         assert_eq!(config.round_trips, 3);
         assert_eq!(config.health_check_interval_secs, 5);
         assert_eq!(config.max_restarts_per_guest, 3);
+        assert!(!config.message_trace_enabled);
     }
 
     #[test]
@@ -1229,6 +1234,15 @@ mod tests {
         .unwrap();
         config.validate().unwrap();
         assert_eq!(config.payload_format, PayloadFormat::Json);
+    }
+
+    #[test]
+    fn run_config_can_enable_message_tracing() {
+        let config: RunConfig = serde_json::from_str(
+            r#"{"payload_bytes":256,"message_trace_enabled":true,"exchange_interval_ms":100,"sample_interval_ms":1000,"auto_stop_minutes":0,"memory_mib":64,"max_table_elements":10000,"epoch_interval_ms":10,"call_timeout_ms":5000}"#,
+        )
+        .unwrap();
+        assert!(config.message_trace_enabled);
     }
 
     #[tokio::test]

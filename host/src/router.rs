@@ -1,6 +1,6 @@
 //! Async message routing between the host and module inboxes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -13,6 +13,8 @@ pub(crate) const HOST_BUS_ID: &str = "__host_bus";
 
 /// Maximum number of routed envelopes retained in the trace.
 const TRACE_LIMIT: usize = 4096;
+/// Maximum estimated bytes retained by the trace.
+const TRACE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 static MESSAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -55,16 +57,38 @@ pub enum RouterError {
     DuplicateEndpoint(String),
 }
 
+#[derive(Default)]
+struct Trace {
+    enabled: bool,
+    bytes: usize,
+    messages: VecDeque<Envelope>,
+}
+
 /// Thread-safe registry mapping module ids to bounded inbox senders.
 #[derive(Clone, Default)]
 pub struct Router {
     endpoints: Arc<RwLock<HashMap<String, mpsc::Sender<Envelope>>>>,
-    trace: Arc<Mutex<Vec<Envelope>>>,
+    trace: Arc<Mutex<Trace>>,
 }
 
 impl Router {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables in-memory message tracing. Tracing is disabled by default.
+    /// Disabling it immediately drops all retained envelopes.
+    pub fn set_trace_enabled(&self, enabled: bool) {
+        let mut trace = self.trace.lock().unwrap();
+        trace.enabled = enabled;
+        if !enabled {
+            trace.bytes = 0;
+            trace.messages = VecDeque::new();
+        }
+    }
+
+    pub fn trace_enabled(&self) -> bool {
+        self.trace.lock().unwrap().enabled
     }
 
     /// Registers an endpoint and returns the receiving half of its inbox.
@@ -102,19 +126,25 @@ impl Router {
             return Err(RouterError::UnknownRecipient(envelope.to));
         };
         let to = envelope.to.clone();
-        let traced = envelope.clone();
+        let from = envelope.from.clone();
+        let kind = envelope.kind.clone();
+        let payload_len = envelope.payload.len();
+        let traced = {
+            let trace = self.trace.lock().unwrap();
+            (trace.enabled && envelope_retained_bytes(&envelope) <= TRACE_MAX_BYTES)
+                .then(|| envelope.clone())
+        };
         match sender.try_send(envelope) {
             Ok(()) => {
                 log!(
                     "[ROUTER] {} -> {} kind={} bytes={}",
-                    traced.from,
-                    traced.to,
-                    traced.kind,
-                    traced.payload.len()
+                    from,
+                    to,
+                    kind,
+                    payload_len
                 );
-                let mut trace = self.trace.lock().unwrap();
-                if trace.len() < TRACE_LIMIT {
-                    trace.push(traced);
+                if let Some(traced) = traced {
+                    self.push_trace(traced);
                 }
                 Ok(())
             }
@@ -151,10 +181,49 @@ impl Router {
         }
     }
 
-    /// Every envelope successfully routed so far (bounded).
+    /// Recent successfully routed envelopes; empty while tracing is disabled.
     pub fn trace(&self) -> Vec<Envelope> {
-        self.trace.lock().unwrap().clone()
+        self.trace
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .cloned()
+            .collect()
     }
+
+    fn push_trace(&self, envelope: Envelope) {
+        let bytes = envelope_retained_bytes(&envelope);
+        if bytes > TRACE_MAX_BYTES {
+            return;
+        }
+
+        let mut trace = self.trace.lock().unwrap();
+        if !trace.enabled {
+            return;
+        }
+        while trace.messages.len() >= TRACE_LIMIT
+            || trace.bytes.saturating_add(bytes) > TRACE_MAX_BYTES
+        {
+            let Some(removed) = trace.messages.pop_front() else {
+                break;
+            };
+            trace.bytes = trace
+                .bytes
+                .saturating_sub(envelope_retained_bytes(&removed));
+        }
+        trace.bytes += bytes;
+        trace.messages.push_back(envelope);
+    }
+}
+
+fn envelope_retained_bytes(envelope: &Envelope) -> usize {
+    std::mem::size_of::<Envelope>()
+        + envelope.message_id.len()
+        + envelope.from.len()
+        + envelope.to.len()
+        + envelope.kind.len()
+        + envelope.payload.len()
 }
 
 #[cfg(test)]
@@ -164,6 +233,7 @@ mod tests {
     #[tokio::test]
     async fn routes_between_two_endpoints() {
         let router = Router::new();
+        router.set_trace_enabled(true);
         let mut a = router.register("a", 4).unwrap();
         let mut b = router.register("b", 4).unwrap();
 
@@ -180,6 +250,59 @@ mod tests {
         let got_a = a.recv().await.unwrap();
         assert_eq!((got_a.from.as_str(), got_a.kind.as_str()), ("b", "reply"));
         assert_eq!(router.trace().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tracing_is_disabled_by_default_without_affecting_delivery() {
+        let router = Router::new();
+        let mut receiver = router.register("b", 1).unwrap();
+
+        router
+            .route(Envelope::new("a", "b", "hello", b"x".to_vec()))
+            .unwrap();
+
+        assert_eq!(receiver.recv().await.unwrap().payload, b"x");
+        assert!(router.trace().is_empty());
+        assert!(!router.trace_enabled());
+    }
+
+    #[tokio::test]
+    async fn enabled_trace_evicts_old_messages_to_stay_within_byte_budget() {
+        let router = Router::new();
+        router.set_trace_enabled(true);
+        let mut receiver = router.register("b", 1).unwrap();
+        let payload_len = TRACE_MAX_BYTES / 8 - 1024;
+
+        for value in 0..10u8 {
+            router
+                .route(Envelope::new("a", "b", "data", vec![value; payload_len]))
+                .unwrap();
+            receiver.recv().await.unwrap();
+        }
+
+        let trace = router.trace.lock().unwrap();
+        assert!(trace.bytes <= TRACE_MAX_BYTES);
+        assert_eq!(trace.messages.len(), 8);
+        assert_eq!(trace.messages.front().unwrap().payload[0], 2);
+        assert_eq!(trace.messages.back().unwrap().payload[0], 9);
+    }
+
+    #[tokio::test]
+    async fn disabling_tracing_releases_retained_messages() {
+        let router = Router::new();
+        router.set_trace_enabled(true);
+        let mut receiver = router.register("b", 1).unwrap();
+        router
+            .route(Envelope::new("a", "b", "hello", b"x".to_vec()))
+            .unwrap();
+        receiver.recv().await.unwrap();
+        assert_eq!(router.trace().len(), 1);
+
+        router.set_trace_enabled(false);
+
+        assert!(router.trace().is_empty());
+        assert!(!router.trace_enabled());
+        assert_eq!(router.trace.lock().unwrap().bytes, 0);
     }
 
     #[tokio::test]

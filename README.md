@@ -66,12 +66,19 @@ running directly on a non-Linux host.
 | Table element cap | 1-100,000 | Maximum elements per Wasm table |
 | Health check interval | 1-60 seconds (default 5) | Host heartbeat frequency for each signal module |
 | Restart attempts per module | 0-100 (default 3) | Automatic recovery budget; `0` disables restarts |
+| Retain message trace | Off by default | Keep up to 4,096 recent routed envelopes within an 8 MiB estimated data budget |
 | Epoch interval | 1-1000 ms | Preemption tick interval |
 | Guest call timeout | 10-60,000 ms | Maximum execution budget for a guest call |
 
 The host validates settings before creating the sandbox. Telemetry storage is bounded: the
 dashboard retains at most 10,000 samples, compacts the JSONL file after it
 exceeds 8 MiB, and keeps at most 100 run records.
+
+In-memory message tracing is disabled by default. Enable “Retain recent message trace” for a
+dashboard run, or call `Supervisor::set_trace_enabled(true)` in library users that need
+`Router::trace()` diagnostics. Enabled traces evict oldest envelopes and retain at most 4,096
+entries and an estimated 8 MiB of envelope data; disabling tracing clears the retained messages.
+The host's `log!` output goes to stdout and is not stored in memory.
 
 Plain bytes are the default payload format. In JSON mode, the host serializes an object whose
 serialized size matches the selected payload size. The signal guest preserves that payload while
@@ -142,9 +149,12 @@ heartbeat acknowledgements; an unhealthy module is restarted with bounded expone
 After the configured retry budget is exhausted the run is marked failed. Set the retry budget to
 zero to disable recovery; a dashboard Kill then ends the run rather than leaving a dead module
 silently active. Killing or stopping a module drops its Wasmtime store and resets its current guest
-linear-memory counter to zero. Process RSS is a separate Linux allocator metric and can remain at
-its high-water mark after memory is freed; the benchmark reports repeated kill/restart RSS deltas
-without requiring RSS to fall after every kill.
+linear-memory counter to zero. In-memory traces are separate from Wasm memory and can retain
+historical message payloads while enabled; they are disabled by default and bounded when enabled.
+Process RSS is a separate Linux allocator metric and can remain at its high-water mark after
+memory is freed, so an RSS increase after killing a module does not by itself mean the Wasm store
+or logs are retained. The benchmark reports repeated kill/restart RSS deltas without requiring RSS
+to fall after every kill.
 
 ### Wasm security model and limits
 

@@ -149,6 +149,11 @@ impl Supervisor {
         &self.router
     }
 
+    /// Enables or disables in-memory message tracing for this supervisor.
+    pub fn set_trace_enabled(&self, enabled: bool) {
+        self.router.set_trace_enabled(enabled);
+    }
+
     /// Waits for the next message addressed to the host.
     pub async fn recv_host(&self, timeout: Duration) -> Option<Envelope> {
         let mut inbox = self.host_inbox.lock().await;
