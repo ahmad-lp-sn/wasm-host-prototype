@@ -16,7 +16,7 @@ use host::sandbox::{Sandbox, SandboxConfig};
 use host::signal;
 use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, Mutex};
 use wasmtime::Module;
 
@@ -24,6 +24,8 @@ const PAGE: &str = include_str!("../../../dashboard/index.html");
 const MAX_SAMPLES: usize = 10_000;
 const MAX_RUNS: usize = 100;
 const MAX_TELEMETRY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RETAINED_TELEMETRY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TELEMETRY_RECORD_BYTES: usize = 64 * 1024;
 const MODULE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 static HEALTH_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -200,6 +202,65 @@ struct MetricSample {
     modules: Vec<ModuleMetric>,
 }
 
+impl MetricSample {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<RetainedSample>()
+            + self.run_id.capacity()
+            + self.modules.capacity() * std::mem::size_of::<ModuleMetric>()
+            + self
+                .modules
+                .iter()
+                .map(|module| {
+                    module.id.capacity() + module.state.capacity() + module.health.capacity()
+                })
+                .sum::<usize>()
+    }
+}
+
+#[derive(Debug)]
+struct RetainedSample {
+    sample: MetricSample,
+    serialized_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct Telemetry {
+    samples: VecDeque<RetainedSample>,
+    retained_bytes: usize,
+    serialized_bytes: usize,
+}
+
+impl Telemetry {
+    fn push(&mut self, sample: MetricSample, serialized_bytes: usize) -> Result<()> {
+        ensure!(
+            serialized_bytes <= MAX_TELEMETRY_RECORD_BYTES
+                && sample.retained_bytes() <= MAX_RETAINED_TELEMETRY_BYTES,
+            "telemetry record exceeds its retention budget"
+        );
+        self.retained_bytes += sample.retained_bytes();
+        self.serialized_bytes += serialized_bytes;
+        self.samples.push_back(RetainedSample {
+            sample,
+            serialized_bytes,
+        });
+        self.trim(MAX_SAMPLES, MAX_TELEMETRY_BYTES as usize);
+        Ok(())
+    }
+
+    fn trim(&mut self, max_samples: usize, max_serialized_bytes: usize) {
+        while self.samples.len() > max_samples
+            || self.serialized_bytes > max_serialized_bytes
+            || self.retained_bytes > MAX_RETAINED_TELEMETRY_BYTES
+        {
+            let Some(oldest) = self.samples.pop_front() else {
+                break;
+            };
+            self.retained_bytes -= oldest.sample.retained_bytes();
+            self.serialized_bytes -= oldest.serialized_bytes;
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct JsonPayload {
     data: String,
@@ -208,7 +269,8 @@ struct JsonPayload {
 #[derive(Default)]
 struct History {
     runs: VecDeque<RunRecord>,
-    samples: VecDeque<MetricSample>,
+    telemetry: Telemetry,
+    telemetry_file_samples: usize,
 }
 
 #[derive(Clone)]
@@ -325,8 +387,10 @@ async fn get_state(State(state): State<AppState>) -> Json<DashboardSnapshot> {
     let samples = displayed_run_id
         .map(|run_id| {
             let samples: Vec<_> = history
+                .telemetry
                 .samples
                 .iter()
+                .map(|entry| &entry.sample)
                 .filter(|sample| sample.run_id == run_id)
                 .collect();
             let start = samples.len().saturating_sub(360);
@@ -986,6 +1050,11 @@ async fn record_sample(
 ) -> Result<()> {
     let mut line = serde_json::to_vec(&sample)?;
     line.push(b'\n');
+    ensure!(
+        line.len() <= MAX_TELEMETRY_RECORD_BYTES
+            && sample.retained_bytes() <= MAX_RETAINED_TELEMETRY_BYTES,
+        "telemetry record exceeds its retention budget"
+    );
     let path = data_dir.join("telemetry.jsonl");
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -995,32 +1064,88 @@ async fn record_sample(
         .with_context(|| format!("could not open telemetry file {}", path.display()))?;
     file.write_all(&line).await?;
     file.flush().await?;
-    {
+    drop(file);
+    let file_samples = {
         let mut history = history.lock().await;
-        history.samples.push_back(sample);
-        while history.samples.len() > MAX_SAMPLES {
-            history.samples.pop_front();
-        }
-    }
-    if tokio::fs::metadata(&path).await?.len() > MAX_TELEMETRY_BYTES {
-        compact_telemetry(&path).await?;
+        history.telemetry.push(sample, line.len())?;
+        history.telemetry_file_samples += 1;
+        history.telemetry_file_samples
+    };
+    if file_samples > MAX_SAMPLES || tokio::fs::metadata(&path).await?.len() > MAX_TELEMETRY_BYTES {
+        let compacted = compact_telemetry(&path).await?;
+        history.lock().await.telemetry_file_samples = compacted.samples.len();
     }
     Ok(())
 }
 
-async fn compact_telemetry(path: &Path) -> Result<()> {
-    let contents = tokio::fs::read_to_string(path)
+async fn read_recent_telemetry(path: &Path) -> Result<(Telemetry, usize, bool)> {
+    let file = tokio::fs::File::open(path)
         .await
-        .with_context(|| format!("could not read telemetry file {}", path.display()))?;
-    let lines: Vec<&str> = contents.lines().rev().take(MAX_SAMPLES).collect();
-    let mut compacted = lines.into_iter().rev().collect::<Vec<_>>().join("\n");
-    if !compacted.is_empty() {
-        compacted.push('\n');
+        .with_context(|| format!("could not open telemetry file {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut telemetry = Telemetry::default();
+    let mut records = 0;
+    loop {
+        line.clear();
+        loop {
+            let buffer = reader.fill_buf().await?;
+            if buffer.is_empty() {
+                let incomplete = !line.is_empty();
+                if incomplete {
+                    eprintln!(
+                        "[DASHBOARD] ignoring an incomplete final telemetry record in {}",
+                        path.display()
+                    );
+                }
+                return Ok((telemetry, records, incomplete));
+            }
+            let newline = buffer.iter().position(|byte| *byte == b'\n');
+            let len = newline.map_or(buffer.len(), |index| index + 1);
+            ensure!(
+                line.len() + len <= MAX_TELEMETRY_RECORD_BYTES,
+                "telemetry record exceeds {} bytes in {}",
+                MAX_TELEMETRY_RECORD_BYTES,
+                path.display()
+            );
+            line.extend_from_slice(&buffer[..len]);
+            reader.consume(len);
+            if newline.is_some() {
+                break;
+            }
+        }
+        let sample: MetricSample = serde_json::from_slice(&line)
+            .with_context(|| format!("invalid telemetry record in {}", path.display()))?;
+        // Re-encoding accounts for defaulted fields in older saved samples.
+        let serialized_bytes = serde_json::to_vec(&sample)?.len() + 1;
+        telemetry.push(sample, serialized_bytes)?;
+        records += 1;
     }
+}
+
+async fn write_telemetry(path: &Path, telemetry: &Telemetry) -> Result<()> {
     let temporary = path.with_extension("jsonl.tmp");
-    tokio::fs::write(&temporary, compacted).await?;
+    let file = tokio::fs::File::create(&temporary)
+        .await
+        .with_context(|| format!("could not create telemetry file {}", temporary.display()))?;
+    let mut writer = BufWriter::new(file);
+    for entry in &telemetry.samples {
+        let mut line = serde_json::to_vec(&entry.sample)?;
+        line.push(b'\n');
+        writer.write_all(&line).await?;
+    }
+    writer.flush().await?;
+    drop(writer);
     tokio::fs::rename(temporary, path).await?;
     Ok(())
+}
+
+async fn compact_telemetry(path: &Path) -> Result<Telemetry> {
+    let (mut telemetry, _, _) = read_recent_telemetry(path).await?;
+    // Leave headroom so the next sample does not trigger another compaction.
+    telemetry.trim(MAX_SAMPLES / 2, MAX_TELEMETRY_BYTES as usize / 2);
+    write_telemetry(path, &telemetry).await?;
+    Ok(telemetry)
 }
 
 async fn push_run(history: &Arc<Mutex<History>>, run: RunRecord) {
@@ -1066,22 +1191,19 @@ async fn load_history(data_dir: &Path) -> Result<History> {
 
     let telemetry_path = data_dir.join("telemetry.jsonl");
     if tokio::fs::try_exists(&telemetry_path).await? {
-        let contents = tokio::fs::read_to_string(&telemetry_path).await?;
-        let mut lines: Vec<&str> = contents.split_terminator('\n').collect();
-        if !contents.is_empty() && !contents.ends_with('\n') {
-            eprintln!(
-                "[DASHBOARD] ignoring an incomplete final telemetry record in {}",
-                telemetry_path.display()
-            );
-            lines.pop();
+        let (mut telemetry, records, incomplete) = read_recent_telemetry(&telemetry_path).await?;
+        let oversized = records > MAX_SAMPLES
+            || tokio::fs::metadata(&telemetry_path).await?.len() > MAX_TELEMETRY_BYTES;
+        if oversized {
+            telemetry.trim(MAX_SAMPLES / 2, MAX_TELEMETRY_BYTES as usize / 2);
         }
-        let start = lines.len().saturating_sub(MAX_SAMPLES);
-        for line in lines.into_iter().skip(start) {
-            let sample = serde_json::from_str(line).with_context(|| {
-                format!("invalid telemetry record in {}", telemetry_path.display())
-            })?;
-            history.samples.push_back(sample);
+        if oversized || incomplete {
+            write_telemetry(&telemetry_path, &telemetry).await?;
+            history.telemetry_file_samples = telemetry.samples.len();
+        } else {
+            history.telemetry_file_samples = records;
         }
+        history.telemetry = telemetry;
     }
     Ok(history)
 }
@@ -1131,6 +1253,262 @@ fn process_stats() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestData(PathBuf);
+
+    impl TestData {
+        async fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "wasm-dashboard-telemetry-{}-{}",
+                std::process::id(),
+                RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            tokio::fs::create_dir(&path).await.unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestData {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("clean up test-owned telemetry directory");
+        }
+    }
+
+    fn telemetry_sample(timestamp_ms: u128, module_count: usize) -> MetricSample {
+        MetricSample {
+            run_id: "previous-run".into(),
+            timestamp_ms,
+            latest_latency_us: Some(1234),
+            exchanges_total: 10_000,
+            trips_total: 90_000,
+            exchanges_per_second: 10.0,
+            rss_kb: 40_000,
+            cpu_ms: 1000,
+            cpu_percent: 1.0,
+            threads: 8,
+            modules: (1..=module_count)
+                .map(|index| ModuleMetric {
+                    id: format!("signal-{index}"),
+                    state: "Running".into(),
+                    health: "healthy".into(),
+                    restart_count: 0,
+                    messages_received: 100_000,
+                    messages_sent: 100_000,
+                    busy_micros: 100_000,
+                    memory_bytes: 1_179_648,
+                    peak_memory_bytes: 1_179_648,
+                })
+                .collect(),
+        }
+    }
+
+    async fn seed_telemetry(path: &Path, count: usize, modules: usize) {
+        let mut file = BufWriter::new(tokio::fs::File::create(path).await.unwrap());
+        for index in 0..count {
+            let mut line = serde_json::to_vec(&telemetry_sample(index as u128, modules)).unwrap();
+            line.push(b'\n');
+            file.write_all(&line).await.unwrap();
+        }
+        file.flush().await.unwrap();
+    }
+
+    #[test]
+    fn telemetry_evicts_oldest_at_count_serialized_and_retained_limits() {
+        let mut telemetry = Telemetry::default();
+        for index in 0..=MAX_SAMPLES {
+            let sample = telemetry_sample(index as u128, 0);
+            let bytes = serde_json::to_vec(&sample).unwrap().len() + 1;
+            telemetry.push(sample, bytes).unwrap();
+        }
+        assert_eq!(telemetry.samples.len(), MAX_SAMPLES);
+        assert_eq!(telemetry.samples.front().unwrap().sample.timestamp_ms, 1);
+        assert_eq!(
+            telemetry.samples.back().unwrap().sample.timestamp_ms,
+            MAX_SAMPLES as u128
+        );
+
+        let mut telemetry = Telemetry::default();
+        for index in 0..MAX_SAMPLES {
+            let sample = telemetry_sample(index as u128, 16);
+            let bytes = serde_json::to_vec(&sample).unwrap().len() + 1;
+            telemetry.push(sample, bytes).unwrap();
+        }
+        assert!(telemetry.samples.front().unwrap().sample.timestamp_ms > 0);
+        assert!(telemetry.serialized_bytes <= MAX_TELEMETRY_BYTES as usize);
+        assert!(telemetry.retained_bytes <= MAX_RETAINED_TELEMETRY_BYTES);
+        assert_eq!(
+            telemetry.samples.back().unwrap().sample.timestamp_ms,
+            MAX_SAMPLES as u128 - 1
+        );
+
+        let mut telemetry = Telemetry::default();
+        for index in 0..3 {
+            let mut sample = telemetry_sample(index, 0);
+            sample
+                .run_id
+                .reserve_exact(MAX_RETAINED_TELEMETRY_BYTES / 2);
+            let bytes = serde_json::to_vec(&sample).unwrap().len() + 1;
+            telemetry.push(sample, bytes).unwrap();
+        }
+        assert!(telemetry.retained_bytes <= MAX_RETAINED_TELEMETRY_BYTES);
+        assert_eq!(telemetry.samples.len(), 1);
+        assert_eq!(telemetry.samples.back().unwrap().sample.timestamp_ms, 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_history_is_bounded_and_compaction_leaves_append_headroom() {
+        let data = TestData::new().await;
+        let path = data.0.join("telemetry.jsonl");
+        seed_telemetry(&path, MAX_SAMPLES, 16).await;
+        assert!(tokio::fs::metadata(&path).await.unwrap().len() > MAX_TELEMETRY_BYTES);
+        let run = RunRecord {
+            id: "previous-run".into(),
+            status: "stopped".into(),
+            config: RunConfig::default(),
+            started_at_ms: 0,
+            stopped_at_ms: Some(1),
+            error: None,
+        };
+        let runs = serde_json::to_vec(&vec![run]).unwrap();
+        tokio::fs::write(data.0.join("runs.json"), &runs)
+            .await
+            .unwrap();
+
+        let history = load_history(&data.0).await.unwrap();
+        assert_eq!(history.runs[0].id, "previous-run");
+        assert!(history.telemetry.samples.len() <= MAX_SAMPLES / 2);
+        assert!(history.telemetry.retained_bytes <= MAX_RETAINED_TELEMETRY_BYTES);
+        assert_eq!(
+            history
+                .telemetry
+                .samples
+                .back()
+                .unwrap()
+                .sample
+                .timestamp_ms,
+            MAX_SAMPLES as u128 - 1
+        );
+        let compacted_bytes = tokio::fs::metadata(&path).await.unwrap().len();
+        assert!(compacted_bytes <= MAX_TELEMETRY_BYTES / 2);
+        assert_eq!(
+            tokio::fs::read(data.0.join("runs.json")).await.unwrap(),
+            runs
+        );
+
+        let history = Arc::new(Mutex::new(history));
+        let mut added_bytes = 0;
+        for index in MAX_SAMPLES..MAX_SAMPLES + 20 {
+            let sample = telemetry_sample(index as u128, 3);
+            added_bytes += serde_json::to_vec(&sample).unwrap().len() as u64 + 1;
+            record_sample(&data.0, &history, sample).await.unwrap();
+        }
+        assert_eq!(
+            tokio::fs::metadata(&path).await.unwrap().len(),
+            compacted_bytes + added_bytes
+        );
+        let (saved, records, incomplete) = read_recent_telemetry(&path).await.unwrap();
+        assert!(!incomplete);
+        assert_eq!(records, history.lock().await.telemetry_file_samples);
+        assert_eq!(
+            saved.samples.back().unwrap().sample.timestamp_ms,
+            MAX_SAMPLES as u128 + 19
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_over_the_file_count_limit_compacts_small_records() {
+        let data = TestData::new().await;
+        let path = data.0.join("telemetry.jsonl");
+        seed_telemetry(&path, MAX_SAMPLES, 0).await;
+        assert!(tokio::fs::metadata(&path).await.unwrap().len() < MAX_TELEMETRY_BYTES);
+        let history = load_history(&data.0).await.unwrap();
+        assert_eq!(history.telemetry_file_samples, MAX_SAMPLES);
+        let history = Arc::new(Mutex::new(history));
+        record_sample(&data.0, &history, telemetry_sample(MAX_SAMPLES as u128, 0))
+            .await
+            .unwrap();
+        let (saved, records, _) = read_recent_telemetry(&path).await.unwrap();
+        assert_eq!(records, MAX_SAMPLES / 2);
+        assert_eq!(records, history.lock().await.telemetry_file_samples);
+        assert_eq!(
+            saved.samples.back().unwrap().sample.timestamp_ms,
+            MAX_SAMPLES as u128
+        );
+        assert_eq!(
+            saved.samples.front().unwrap().sample.timestamp_ms,
+            (MAX_SAMPLES / 2 + 1) as u128
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_tail_is_repaired_before_new_records_are_appended() {
+        let data = TestData::new().await;
+        let path = data.0.join("telemetry.jsonl");
+        seed_telemetry(&path, 2, 3).await;
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
+        file.write_all(b"{\"run_id\":").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+        let history = load_history(&data.0).await.unwrap();
+        assert_eq!(history.telemetry_file_samples, 2);
+        let history = Arc::new(Mutex::new(history));
+        record_sample(&data.0, &history, telemetry_sample(2, 3))
+            .await
+            .unwrap();
+        let (saved, records, incomplete) = read_recent_telemetry(&path).await.unwrap();
+        assert!(!incomplete);
+        assert_eq!(records, 3);
+        assert_eq!(saved.samples.back().unwrap().sample.timestamp_ms, 2);
+    }
+
+    #[tokio::test]
+    async fn telemetry_reader_accepts_exact_record_limit_and_rejects_oversize_or_corruption() {
+        let data = TestData::new().await;
+        let path = data.0.join("telemetry.jsonl");
+        let mut sample = telemetry_sample(0, 0);
+        sample.run_id.clear();
+        let base_bytes = serde_json::to_vec(&sample).unwrap().len() + 1;
+        sample.run_id = "x".repeat(MAX_TELEMETRY_RECORD_BYTES - base_bytes);
+        let history = Arc::new(Mutex::new(History::default()));
+        record_sample(&data.0, &history, sample.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::metadata(&path).await.unwrap().len(),
+            MAX_TELEMETRY_RECORD_BYTES as u64
+        );
+        assert_eq!(read_recent_telemetry(&path).await.unwrap().1, 1);
+        sample.run_id.push('x');
+        assert!(record_sample(&data.0, &history, sample).await.is_err());
+        assert_eq!(read_recent_telemetry(&path).await.unwrap().1, 1);
+
+        tokio::fs::write(&path, vec![b'x'; MAX_TELEMETRY_RECORD_BYTES + 1])
+            .await
+            .unwrap();
+        let error = read_recent_telemetry(&path).await.unwrap_err().to_string();
+        assert!(error.contains("telemetry record exceeds"), "{error}");
+        tokio::fs::write(&path, b"not-json\n").await.unwrap();
+        let error = compact_telemetry(&path).await.unwrap_err().to_string();
+        assert!(error.contains("invalid telemetry record"), "{error}");
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"not-json\n");
+    }
+
+    #[tokio::test]
+    async fn compaction_write_failure_preserves_existing_telemetry() {
+        let data = TestData::new().await;
+        let path = data.0.join("telemetry.jsonl");
+        seed_telemetry(&path, 2, 3).await;
+        let original = tokio::fs::read(&path).await.unwrap();
+        tokio::fs::create_dir(path.with_extension("jsonl.tmp"))
+            .await
+            .unwrap();
+        assert!(compact_telemetry(&path).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original);
+    }
 
     const CONTROL_GUEST_WAT: &str = r#"(module
       (import "host" "send_message" (func $send (param i32 i32 i32 i32 i32 i32) (result i32)))

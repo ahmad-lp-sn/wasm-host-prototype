@@ -71,8 +71,13 @@ running directly on a non-Linux host.
 | Guest call timeout | 10-60,000 ms | Maximum execution budget for a guest call |
 
 The host validates settings before creating the sandbox. Telemetry storage is bounded: the
-dashboard retains at most 10,000 samples, compacts the JSONL file after it
-exceeds 8 MiB, and keeps at most 100 run records.
+dashboard retains at most 10,000 samples within 8 MiB budgets for serialized data and estimated
+in-memory sample data, and keeps at most 100 run records. Oldest telemetry is evicted first.
+When the JSONL file exceeds 8 MiB or 10,000 records, streaming compaction keeps the newest
+records within 4 MiB and 5,000 records, leaving headroom for new samples. Loading saved history
+also uses bounded buffers and compacts oversized files, so existing Docker volumes do not need
+to be deleted. An incomplete final record is discarded before new records are appended; malformed
+complete records or records larger than 64 KiB produce an explicit error.
 The dashboard compiles the signal guest once per run and reuses that compiled module when it
 restarts a killed or unhealthy guest, avoiding repeated compilation during recovery.
 
@@ -155,7 +160,10 @@ linear-memory counter to zero. In-memory traces are separate from Wasm memory an
 historical message payloads while enabled; they are disabled by default and bounded when enabled.
 Process RSS is a separate Linux allocator metric and can remain at its high-water mark after
 memory is freed, so an RSS increase after killing a module does not by itself mean the Wasm store
-or logs are retained. The benchmark reports repeated kill/restart RSS deltas without requiring RSS
+or logs are retained. Older telemetry files could remain above the compaction threshold when
+10,000 large records exceeded 8 MiB, causing repeated whole-file copies and elevated allocator RSS.
+The bounded streaming loader and compactor avoid those copies. The benchmark reports repeated
+kill/restart RSS deltas without requiring RSS
 to fall after every kill.
 
 ### Wasm security model and limits
