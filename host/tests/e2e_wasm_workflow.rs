@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use host::router::{Envelope, HOST_ID};
 use host::sandbox::{Sandbox, SandboxConfig};
+use host::signal;
 use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
 use serde::{Deserialize, Serialize};
 
 const WAIT: Duration = Duration::from_secs(5);
-const GUESTS: [&str; 3] = ["guest_ping", "guest_pong", "guest_hang"];
+const GUESTS: [&str; 4] = ["guest_ping", "guest_pong", "guest_hang", "guest_signal"];
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct JsonPayload {
@@ -41,7 +42,16 @@ fn wasm(name: &str) -> PathBuf {
         }
         let status = Command::new(env!("CARGO"))
             .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
-            .args(["-p", "guest_ping", "-p", "guest_pong", "-p", "guest_hang"])
+            .args([
+                "-p",
+                "guest_ping",
+                "-p",
+                "guest_pong",
+                "-p",
+                "guest_hang",
+                "-p",
+                "guest_signal",
+            ])
             .status()
             .expect("failed to run cargo");
         assert!(status.success(), "building wasm guests failed");
@@ -232,6 +242,31 @@ async fn graceful_stop_and_restart() {
 
     spawn(&sup, "ping", "guest_ping").await;
     assert_eq!(run_exchange(&sup, "two").await.payload, b"count=3;TWO!!!");
+}
+
+#[tokio::test]
+async fn signal_ring_completes_each_origin_trip() {
+    let sup = supervisor();
+    let ids = signal::module_ids(4).unwrap();
+    for id in &ids {
+        spawn(&sup, id, "guest_signal").await;
+    }
+    signal::configure_ring(&sup, &ids, WAIT).await.unwrap();
+    let before = sup
+        .list_modules()
+        .into_iter()
+        .map(|module| (module.id, (module.messages_received, module.messages_sent)))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    signal::exchange(&sup, &ids, 2, b"trip-payload", WAIT)
+        .await
+        .unwrap();
+
+    for module in sup.list_modules() {
+        let (received, sent) = before.get(&module.id).copied().unwrap();
+        assert_eq!(module.messages_received - received, 5 * 2);
+        assert_eq!(module.messages_sent - sent, 5 * 2);
+    }
 }
 
 #[test]

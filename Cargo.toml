@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["host", "guest_ping", "guest_pong", "guest_hang"]
+members = ["host", "guest_ping", "guest_pong", "guest_hang", "guest_signal"]
 
 [profile.release]
 opt-level = "s"

@@ -5,7 +5,7 @@ RUN rustup target add wasm32-unknown-unknown
 COPY . .
 RUN cargo build --release -p host --bin dashboard \
     && cargo build --release --target wasm32-unknown-unknown \
-       -p guest_ping -p guest_pong -p guest_hang
+       -p guest_ping -p guest_pong -p guest_hang -p guest_signal
 
 FROM debian:bookworm-slim
 
@@ -16,6 +16,7 @@ COPY --from=build /src/target/release/dashboard /usr/local/bin/dashboard
 COPY --from=build /src/target/wasm32-unknown-unknown/release/guest_ping.wasm /app/wasm/guest_ping.wasm
 COPY --from=build /src/target/wasm32-unknown-unknown/release/guest_pong.wasm /app/wasm/guest_pong.wasm
 COPY --from=build /src/target/wasm32-unknown-unknown/release/guest_hang.wasm /app/wasm/guest_hang.wasm
+COPY --from=build /src/target/wasm32-unknown-unknown/release/guest_signal.wasm /app/wasm/guest_signal.wasm
 
 ENV DASHBOARD_BIND=0.0.0.0:8080 \
     DATA_DIR=/data \

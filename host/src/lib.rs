@@ -23,6 +23,7 @@ macro_rules! log {
 
 pub mod router;
 pub mod sandbox;
+pub mod signal;
 pub mod supervisor;
 
 use std::path::PathBuf;

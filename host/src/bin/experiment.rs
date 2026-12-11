@@ -1,7 +1,7 @@
 // Runs latency / responsiveness / throughput experiments against real guest
 // artifacts and writes a single interactive HTML report.
 //
-// usage: experiment [--out report/report.html] [--wasm-dir <dir>]
+// usage: experiment [--out report/report.html] [--wasm-dir <dir>] [--signal-modules <2-16>]
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{ensure, Context, Result};
 use host::router::{Envelope, HOST_ID};
 use host::sandbox::{Sandbox, SandboxConfig};
+use host::signal;
 use host::supervisor::{ModuleSpec, Supervisor};
 use serde::{Deserialize, Serialize};
 
@@ -228,6 +229,7 @@ async fn main() -> Result<()> {
     let mut sizes = vec![16, 64, 256, 1024];
     let mut iterations = 100usize;
     let mut throughput_exchanges = 1000usize;
+    let mut signal_modules = signal::DEFAULT_MODULE_COUNT;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -256,6 +258,18 @@ async fn main() -> Result<()> {
                 ensure!(
                     throughput_exchanges > 0 && throughput_exchanges <= 100_000,
                     "throughput exchanges must be between 1 and 100000"
+                );
+            }
+            "--signal-modules" => {
+                signal_modules = args
+                    .next()
+                    .context("--signal-modules needs a value")?
+                    .parse()?;
+                ensure!(
+                    (signal::MIN_MODULE_COUNT..=signal::MAX_MODULE_COUNT).contains(&signal_modules),
+                    "signal modules must be between {} and {}",
+                    signal::MIN_MODULE_COUNT,
+                    signal::MAX_MODULE_COUNT
                 );
             }
             other => anyhow::bail!("unknown argument `{other}`"),
@@ -337,6 +351,87 @@ async fn main() -> Result<()> {
         samples_us: stop,
         size_bytes: None,
     });
+
+    let signal_ids = signal::module_ids(signal_modules)?;
+    for id in &signal_ids {
+        sup.spawn_module(ModuleSpec::from_path(id, wasm("signal")))
+            .await?;
+    }
+    signal::configure_ring(&sup, &signal_ids, WAIT).await?;
+    for _ in 0..20 {
+        signal::exchange(&sup, &signal_ids, 1, representative.as_bytes(), WAIT).await?;
+    }
+
+    phase("signal ring payloads");
+    eprintln!("signal ring trip latency");
+    for bytes in &sizes {
+        let payload = vec![b'a'; *bytes];
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            samples.push(
+                signal::exchange(&sup, &signal_ids, 1, &payload, WAIT)
+                    .await?
+                    .as_micros(),
+            );
+        }
+        series.push(Series {
+            id: format!("signal_{bytes}"),
+            group: "signal",
+            title: format!("Signal ring trip ({signal_modules} modules, {bytes} B)"),
+            description: "One trip starts one signal at every configured module; each signal visits every other module once and returns to its origin.",
+            samples_us: samples,
+            size_bytes: Some(*bytes),
+        });
+    }
+
+    phase("signal kill/restart cycles");
+    eprintln!("signal guest kill/restart resource cycles");
+    let mut restart_samples = Vec::with_capacity(iterations);
+    let (rss_before_cycles, _, _, _) = proc_stats();
+    let mut peak_rss_after_cycles = rss_before_cycles;
+    for _ in 0..iterations {
+        let module_id = &signal_ids[0];
+        let started = Instant::now();
+        sup.kill_module(module_id).await?;
+        let killed = sup
+            .list_modules()
+            .into_iter()
+            .find(|module| module.id == *module_id)
+            .context("killed signal module disappeared from supervisor")?;
+        ensure!(
+            killed.memory_bytes == 0,
+            "killed signal module retained {} bytes of guest memory",
+            killed.memory_bytes
+        );
+        sup.spawn_module(ModuleSpec::from_path(module_id, wasm("signal")))
+            .await?;
+        signal::configure_ring(&sup, &signal_ids, WAIT).await?;
+        signal::exchange(&sup, &signal_ids, 1, b"restart-check", WAIT).await?;
+        restart_samples.push(started.elapsed().as_micros());
+        peak_rss_after_cycles = peak_rss_after_cycles.max(proc_stats().0);
+    }
+    let (rss_after_cycles, _, _, _) = proc_stats();
+    scalars.push((
+        "Signal kill/restart RSS delta (max)".into(),
+        peak_rss_after_cycles as f64 - rss_before_cycles as f64,
+        "KiB",
+    ));
+    scalars.push((
+        "Signal kill/restart RSS delta (final)".into(),
+        rss_after_cycles as f64 - rss_before_cycles as f64,
+        "KiB",
+    ));
+    series.push(Series {
+        id: "signal_kill_restart".into(),
+        group: "lifecycle",
+        title: "Signal module kill + restart".into(),
+        description: "Repeatedly kills one signal guest, verifies its current guest-memory metric resets to zero, respawns it, reconfigures the ring, and completes a recovery trip. Process RSS is reported separately because the allocator may retain freed pages.",
+        samples_us: restart_samples,
+        size_bytes: None,
+    });
+    for id in &signal_ids {
+        sup.stop_module(id, Duration::from_secs(2)).await?;
+    }
 
     sup.spawn_module(ModuleSpec::from_path("ping", wasm("ping")))
         .await?;
@@ -629,6 +724,7 @@ async fn main() -> Result<()> {
     let throughput_end = clock.elapsed().as_millis();
     sup.stop_module("ping", Duration::from_secs(2)).await?;
     sup.stop_module("pong", Duration::from_secs(2)).await?;
+    sup.shutdown().await;
     sampler.abort();
     let (rss_kb, peak_rss_kb, cpu_ms, threads) = proc_stats();
     let modules: Vec<String> = sup
@@ -654,7 +750,7 @@ async fn main() -> Result<()> {
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     write!(
         json,
-        "{{\"meta\":{{\"generated_unix\":{generated},\"os\":{},\"arch\":{},\"cpus\":{cpus},\"epoch_ms\":{epoch_ms},\"iterations\":{iterations},\"throughput_exchanges\":{throughput_exchanges},\"throughput_runs\":{THROUGHPUT_RUNS},\"throughput_warmup_exchanges_per_size\":{warmup_exchanges},\"message_sizes\":[{}]}},\"series\":[",
+        "{{\"meta\":{{\"generated_unix\":{generated},\"os\":{},\"arch\":{},\"cpus\":{cpus},\"epoch_ms\":{epoch_ms},\"iterations\":{iterations},\"throughput_exchanges\":{throughput_exchanges},\"throughput_runs\":{THROUGHPUT_RUNS},\"throughput_warmup_exchanges_per_size\":{warmup_exchanges},\"signal_modules\":{signal_modules},\"message_sizes\":[{}]}},\"series\":[",
         json_str(std::env::consts::OS),
         json_str(std::env::consts::ARCH),
         sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(","),

@@ -2,7 +2,8 @@
 
 Async Wasm micro-service host built on Wasmtime + Tokio. Each guest module runs in its own
 Tokio task with an isolated `Store`, memory/table limits and epoch-based preemption; the host
-routes messages between modules and supports start, graceful stop and preemptive kill.
+routes messages between modules and supports start, graceful stop and preemptive kill. The
+dashboard and benchmark include a configurable signal-ring workload.
 
 ```sh
 ./scripts/build-wasm.sh                       # build guest .wasm artifacts
@@ -17,9 +18,10 @@ buffer at `ptr` holds `from ++ kind ++ payload`.
 
 ## Live experiment dashboard
 
-The Docker dashboard runs a continuous ping/pong workload and shows live latency, exchange rate,
-host CPU and resident memory, guest linear memory, and per-module counters. It also lets you stop a
-run, keeps recent run records, and retains the latest 10,000 telemetry samples in a Docker volume.
+The Docker dashboard runs a continuous signal-ring workload and shows live batch latency, completed
+signal trips, host CPU and resident memory, guest linear memory, and per-module counters. It lets
+you configure 2–16 identical signal modules, kill/recover an individual module, stop a run, and
+keeps recent run records and up to 10,000 telemetry samples in a Docker volume.
 
 ```sh
 docker compose up --build -d
@@ -53,16 +55,17 @@ running directly on a non-Linux host.
 
 | Parameter | Valid range | Effect |
 |---|---:|---|
-| Payload size | 12-1024 bytes | Bytes sent in each ping/pong exchange |
-| Payload format | Plain bytes or JSON | JSON mode sends an exact-size `{"data":"..."}` object through both guests |
-| Round trips | 1-1000 (default 3) | Ping/pong message pairs completed per exchange |
+| Signal modules | 2-16 (default 3) | Number of identical signal-capable Wasm modules in the ring |
+| Payload size | 12-1024 bytes | Opaque payload bytes carried by each signal |
+| Payload format | Plain bytes or JSON | JSON mode sends an exact-size `{"data":"..."}` payload |
+| Trips per module | 1-1000 (default 3) | Each module originates one signal per trip; each signal visits every other module once and returns to its origin |
 | Exchange interval | 10-5000 ms | Delay between workload exchanges |
 | Sample interval | 250-10,000 ms | Frequency of resource/throughput samples |
 | Auto-stop | 0-1440 minutes | `0` runs until Stop is pressed |
 | Guest memory cap | 1-1024 MiB | Wasmtime linear-memory limit per guest |
 | Table element cap | 1-100,000 | Maximum elements per Wasm table |
-| Health check interval | 1-60 seconds (default 5) | Host heartbeat frequency for each guest |
-| Restart attempts per guest | 0-100 (default 3) | Automatic recovery budget; `0` disables restarts |
+| Health check interval | 1-60 seconds (default 5) | Host heartbeat frequency for each signal module |
+| Restart attempts per module | 0-100 (default 3) | Automatic recovery budget; `0` disables restarts |
 | Epoch interval | 1-1000 ms | Preemption tick interval |
 | Guest call timeout | 10-60,000 ms | Maximum execution budget for a guest call |
 
@@ -71,9 +74,10 @@ dashboard retains at most 10,000 samples, compacts the JSONL file after it
 exceeds 8 MiB, and keeps at most 100 run records.
 
 Plain bytes are the default payload format. In JSON mode, the host serializes an object whose
-serialized size matches the selected payload size. Both `ping.wasm` and `pong.wasm` parse that
-JSON and serialize it again on each hop; the host checks that the returned object is unchanged.
-This measures JSON parsing/serialization together with routing, not compression.
+serialized size matches the selected payload size. The signal guest preserves that payload while
+parsing and forwarding its signal envelope; the host verifies the payload is unchanged at trip
+completion. The signal workload measures routing and envelope serialization, not inner JSON
+parsing or compression.
 
 ### Experiment and communication diagrams
 
@@ -82,50 +86,65 @@ flowchart LR
     Browser["Browser dashboard<br/>controls + charts + kill actions"] -->|"localhost HTTP"| API["Dashboard API"]
     API --> Supervisor["Tokio supervisor"]
     Supervisor --> Bus["Bounded host event bus"]
-    Bus -->|"forwards guest events"| Ping["ping.wasm<br/>own Wasmtime Store"]
-    Bus -->|"forwards guest events"| Pong["pong.wasm<br/>own Wasmtime Store"]
+    Bus -->|"forwards each signal hop"| Ring["2–16 signal.wasm instances<br/>one isolated Store each"]
     API --> Health["Heartbeat checks + bounded recovery"]
     Health --> Supervisor
     Supervisor --> Sandbox["Wasmtime sandbox<br/>memory/table limits + epoch deadlines"]
     API --> History[("Mounted volume<br/>run history + telemetry")]
 ```
 
-Each exchange starts at the host, runs the configured number of ping/pong rounds, and returns a
-`done` message to the host. Every guest-to-guest message is first sent to the host bus and then
-forwarded to its destination; guests do not route directly to each other. Each guest has its own
-Wasmtime `Store` and host-managed bounded inbox.
+Each batch starts one signal from every configured module for each configured trip. A signal visits
+each other module exactly once, then returns to its origin, which reports the completed trip to the
+host. Every guest-to-guest message is first sent to the host bus and then forwarded to its
+destination; guests do not route directly to each other. Each guest has its own Wasmtime `Store`
+and host-managed bounded inbox.
 
 ```mermaid
 sequenceDiagram
     participant UI as Dashboard
     participant H as Host Event Bus
-    participant A as ping.wasm
-    participant B as pong.wasm
+    participant A as signal-1
+    participant B as signal-2
+    participant C as signal-N
     UI->>H: Start(config)
-    H->>A: Configure round count + start(payload)
-    loop configured round trips
-        A->>H: ping event addressed to pong
-        H->>B: Forward ping
-        B->>H: pong event addressed to ping
-        H->>A: Forward pong
+    H->>A: Configure next module and ring size
+    H->>B: Configure next module and ring size
+    H->>C: Configure next module and ring size
+    loop each configured trip
+        par one signal per module origin
+            H->>A: Start signal
+            H->>B: Start signal
+            H->>C: Start signal
+        end
+        A->>H: Signal addressed to next module
+        H->>B: Forward signal
+        B->>H: Signal addressed to next module
+        H->>C: Forward signal
+        C->>H: Signal returns to its origin
+        H->>A: Forward signal
+        A->>H: Report completed trip
     end
-    A->>H: done(result)
     loop health check interval
         H->>A: health_check
         A->>H: health_ok
         H->>B: health_check
         B->>H: health_ok
+        H->>C: health_check
+        C->>H: health_ok
     end
     UI->>H: Kill guest action
-    H->>A: Kill + bounded restart (if enabled)
+    H->>B: Kill + bounded restart (if enabled)
     H-->>UI: live state, health, restart count, and metrics
 ```
 
 The diagram's guest Kill actions simulate a crash. The host checks both supervisor state and
-heartbeat acknowledgements; an unhealthy guest is restarted with bounded exponential backoff.
+heartbeat acknowledgements; an unhealthy module is restarted with bounded exponential backoff.
 After the configured retry budget is exhausted the run is marked failed. Set the retry budget to
-zero to disable recovery; a dashboard Kill then ends the run rather than leaving a dead guest
-silently active.
+zero to disable recovery; a dashboard Kill then ends the run rather than leaving a dead module
+silently active. Killing or stopping a module drops its Wasmtime store and resets its current guest
+linear-memory counter to zero. Process RSS is a separate Linux allocator metric and can remain at
+its high-water mark after memory is freed; the benchmark reports repeated kill/restart RSS deltas
+without requiring RSS to fall after every kill.
 
 ### Wasm security model and limits
 
@@ -147,8 +166,8 @@ uploaded Wasm modules.
 ## Experiment report
 
 `report/report.html` is a self-contained, mobile-friendly interactive report (latency histograms /
-CDFs, responsiveness during a runaway module, payload scaling, throughput, CPU and RAM over time,
-per-module accounting). Open it directly in a browser. Regenerate it with:
+CDFs, signal-ring trips, responsiveness during a runaway module, payload scaling, throughput, CPU
+and RAM over time, per-module accounting). Open it directly in a browser. Regenerate it with:
 
 ```sh
 ./scripts/build-wasm.sh
@@ -164,7 +183,7 @@ the latest measurements.
 
 | Chart | What it shows | How to explore |
 |---|---|---|
-| Latency explorer | Latency distribution for each lifecycle, payload, and JSON series | Select a series, then switch between histogram, ordered samples, and CDF; toggle log scale |
+| Latency explorer | Latency distribution for signal-ring trips and each lifecycle, payload, and JSON series | Select a series, then switch between histogram, ordered samples, and CDF; toggle log scale |
 | Responsiveness | Exchange latency before, during, and after a runaway guest | Compare the three CDF curves |
 | Payload scaling | p50 and p99 latency by payload size | Compare plain-byte and JSON series at the same size |
 | CPU and memory | Process and per-module resource use over experiment phases | Switch resource tabs and inspect phase-level summaries |
@@ -178,14 +197,19 @@ Run locally (sizes must be 12–1024 bytes):
 ```sh
 cargo run --release -p host --bin benchmark -- \
   --message-sizes 16,64,256,1024 \
+  --signal-modules 3 \
   --iterations 100 \
   --throughput-exchanges 1000 \
   --out benchmark-output/report.html \
   --json-out benchmark-output/results.json
 ```
 
-Each configured size gets its own latency and throughput measurements. Throughput measurements
-warm up each size (up to 100 exchanges), then run four timed passes in a rotated size order;
+The benchmark measures signal-ring trip latency for each configured size and repeatedly kills,
+restarts, and reconfigures one signal module; it verifies that the killed module's current guest
+memory returns to zero and reports max/final process RSS deltas. It also retains the ping/pong
+baseline, runaway-module responsiveness, and JSON series. The legacy ping/pong workload provides
+per-size latency and throughput measurements. Throughput measurements warm up each size (up to 100
+exchanges), then run four timed passes in a rotated size order;
 the reported exchange rate is the total exchanges divided by total timed duration. A complete
 exchange is sequential and routes eight messages (seven guest-module deliveries), so exchanges/s
 is not bytes/s. Fixed routing and scheduling costs can dominate at these payload sizes, and the
@@ -198,12 +222,14 @@ comparisons. The largest configured size is used for baseline and responsiveness
 The HTML report is self-contained and phone-friendly. The JSON file contains the same raw samples
 and process/module metrics.
 
-The report also runs a JSON workload at the same configured sizes. Its total serialized JSON
-payload is exactly the selected size and has the shape `{"data":"…"}`; the data is deterministic,
-seeded random-looking text so it is repeatable and avoids repeated-character payloads. The host
-serializes the object and parses the final reply, while both guest modules parse and reserialize
-the unchanged object on every hop. This measures JSON handling plus routing; it does not measure
-compression. The 12-byte minimum allows the object to contain at least one data character.
+The legacy ping/pong report series also runs a JSON workload at the same configured sizes. Its
+total serialized JSON payload is exactly the selected size and has the shape `{"data":"…"}`; the
+data is deterministic, seeded random-looking text so it is repeatable and avoids
+repeated-character payloads. The host serializes the object and parses the final reply, while both
+ping/pong guest modules parse and reserialize the unchanged object on every hop. This measures JSON
+handling plus routing; it does not measure compression. The signal-ring workload instead carries
+its selected payload unchanged through each hop. The 12-byte minimum allows the object to contain
+at least one data character.
 
 Each successful run of the **Wasm host benchmark** workflow publishes the interactive report to
 [GitHub Pages](https://ahmad-lp-sn.github.io/wasm-host-prototype/); the matching raw results are
@@ -229,6 +255,7 @@ jobs:
       message_sizes: "32,128,512,1024"
       iterations: 200
       throughput_exchanges: 2000
+      signal_modules: 3
 ```
 
 Reusable workflows called from a different repository run in the caller's repository context; to

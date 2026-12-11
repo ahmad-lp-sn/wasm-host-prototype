@@ -62,7 +62,7 @@
     .run-meta { display: flex; flex-wrap: wrap; gap: 14px; margin: 14px 0 0; color: var(--muted); font-size: .8rem; }
     .chart-wrap { height: 210px; }
     canvas { width: 100%; height: 100%; }
-    .flow { width: 100%; min-height: 210px; display: block; }
+    .flow { width: 100%; min-height: 500px; display: block; }
     .flow text { fill: var(--text); font: 13px system-ui, sans-serif; }
     .flow .sub { fill: var(--muted); font-size: 10px; }
     .flow .node { fill: #172b49; stroke: #476997; stroke-width: 1.4; }
@@ -109,6 +109,7 @@
       <h2>Run configuration</h2>
       <form id="config">
         <div class="fields">
+          <label>Running signal modules<input name="module_count" type="number" min="2" max="16" value="3" required></label>
           <label>Payload (bytes)<input name="payload_bytes" type="number" min="12" max="1024" value="256" required></label>
           <label>Payload format
             <select name="payload_format">
@@ -116,7 +117,7 @@
               <option value="json">JSON object</option>
             </select>
           </label>
-          <label>Round trips<input name="round_trips" type="number" min="1" max="1000" value="3" required></label>
+          <label>Trips per module<input name="round_trips" type="number" min="1" max="1000" value="3" required></label>
           <label>Exchange interval (ms)<input name="exchange_interval_ms" type="number" min="10" max="5000" value="100" required></label>
           <label>Sample interval (ms)<input name="sample_interval_ms" type="number" min="250" max="10000" value="1000" required></label>
           <label>Auto-stop (minutes)<input name="auto_stop_minutes" type="number" min="0" max="1440" value="0" required></label>
@@ -127,7 +128,7 @@
           <label>Epoch interval (ms)<input name="epoch_interval_ms" type="number" min="1" max="1000" value="10" required></label>
           <label>Guest call timeout (ms)<input name="call_timeout_ms" type="number" min="10" max="60000" value="5000" required></label>
         </div>
-        <p class="hint">Set auto-stop to 0 to keep running until Stop. JSON mode sends an exact-size object that both guests parse and reserialize. Guest messages pass through the host bus; failed or killed guests are restarted up to the retry limit. With 0 retries, a guest failure ends the run.</p>
+        <p class="hint">Each module originates a signal for every configured trip; every signal visits every other module once and returns to its origin. Set auto-stop to 0 to run until Stop. Killed or unhealthy guests are restarted up to the retry limit.</p>
         <div class="actions">
           <button id="start" type="submit">Start experiment</button>
           <button id="stop" class="stop" type="button" disabled>Stop</button>
@@ -139,10 +140,10 @@
     <section class="panel overview">
       <h2>Live overview</h2>
       <div class="cards">
-        <div class="metric"><div class="label">Latest round trip</div><div class="value" id="latency">- <span class="unit">ms</span></div></div>
-        <div class="metric"><div class="label">Exchange rate</div><div class="value" id="rate">- <span class="unit">/s</span></div></div>
+        <div class="metric"><div class="label">Latest signal batch</div><div class="value" id="latency">- <span class="unit">ms</span></div></div>
+        <div class="metric"><div class="label">Signal batch rate</div><div class="value" id="rate">- <span class="unit">/s</span></div></div>
         <div class="metric"><div class="label">Host resident memory</div><div class="value" id="rss">- <span class="unit">MiB</span></div></div>
-        <div class="metric"><div class="label">Completed exchanges</div><div class="value" id="total">0</div></div>
+        <div class="metric"><div class="label">Completed signal trips</div><div class="value" id="total">0</div></div>
       </div>
       <div class="run-meta" id="runMeta"><span>No active run</span></div>
       <div class="notice">Metrics describe this experiment process and its Wasm guests; they are not a security certification or a substitute for OS/container isolation.</div>
@@ -156,28 +157,8 @@
 
     <section class="panel wide">
       <h2>Communication flow</h2>
-      <svg class="flow" id="communicationFlow" viewBox="0 0 900 250" role="img" aria-label="Guest messages are sent to the host event bus and forwarded between ping and pong; guest states and kill actions are shown">
+      <svg class="flow" id="communicationFlow" viewBox="0 0 900 500" role="img" aria-label="Configured signal modules form a ring routed through the host event bus; module states and kill actions are shown">
         <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#79b5ff"></path></marker></defs>
-        <rect class="node" x="75" y="75" width="165" height="125" rx="12"></rect>
-        <text x="157" y="98" text-anchor="middle">ping.wasm</text><text class="sub" x="157" y="116" text-anchor="middle">Guest A - isolated Store</text>
-        <text class="state" id="pingState" x="157" y="136" text-anchor="middle">Idle</text>
-        <g class="kill-action" data-kill="ping" role="button" tabindex="-1" aria-label="Kill ping guest" aria-disabled="true">
-          <rect x="127" y="150" width="60" height="25" rx="6"></rect><text x="157" y="167" text-anchor="middle">Kill</text>
-        </g>
-        <rect class="node host" x="375" y="80" width="150" height="100" rx="12"></rect>
-        <text x="450" y="106" text-anchor="middle">Host event bus</text><text class="sub" x="450" y="126" text-anchor="middle">Route + health checks</text>
-        <text class="sub" id="busState" x="450" y="148" text-anchor="middle">Waiting for run</text>
-        <rect class="node" x="660" y="75" width="165" height="125" rx="12"></rect>
-        <text x="742" y="98" text-anchor="middle">pong.wasm</text><text class="sub" x="742" y="116" text-anchor="middle">Guest B - isolated Store</text>
-        <text class="state" id="pongState" x="742" y="136" text-anchor="middle">Idle</text>
-        <g class="kill-action" data-kill="pong" role="button" tabindex="-1" aria-label="Kill pong guest" aria-disabled="true">
-          <rect x="712" y="150" width="60" height="25" rx="6"></rect><text x="742" y="167" text-anchor="middle">Kill</text>
-        </g>
-        <path class="arrow" d="M375 98 C320 50, 290 50, 240 98"></path><text class="label" x="307" y="51" text-anchor="middle">start / health probe</text>
-        <path class="arrow" d="M240 135 C285 170, 325 170, 375 135"></path><text class="label" x="307" y="190" text-anchor="middle">guest event / reply</text>
-        <path class="arrow" d="M525 98 C575 50, 610 50, 660 98"></path><text class="label" x="592" y="51" text-anchor="middle">host forwards event</text>
-        <path class="arrow" d="M660 135 C610 170, 575 170, 525 135"></path><text class="label" x="592" y="190" text-anchor="middle">guest event to bus</text>
-        <text class="sub" x="450" y="222" text-anchor="middle">Kill triggers recovery using the configured per-guest restart budget</text>
       </svg>
     </section>
 
@@ -303,19 +284,66 @@
 
   function renderDiagram(samples, active, config) {
     const modules = samples.at(-1)?.modules || [];
-    for (const id of ["ping", "pong"]) {
-      const module = modules.find(item => item.id === id);
-      const state = document.getElementById(`${id}State`);
-      const action = document.querySelector(`[data-kill="${id}"]`);
-      state.textContent = module ? `${module.health || "unknown"} / ${module.state}` : (active ? "Starting..." : "Idle");
-      state.style.fill = module?.health === "healthy" ? "var(--green)" : "var(--yellow)";
-      const disabled = !active || !module || module.state !== "Running";
-      action.setAttribute("aria-disabled", String(disabled));
-      action.setAttribute("tabindex", disabled ? "-1" : "0");
-    }
-    document.getElementById("busState").textContent = active
-      ? `Forwarding | health every ${config.health_check_interval_secs}s`
-      : "Waiting for run";
+    const svg = document.querySelector("#communicationFlow");
+    const defs = svg.querySelector("defs").cloneNode(true);
+    svg.replaceChildren(defs);
+    const moduleCount = config?.module_count || modules.length || 3;
+    const visibleModules = Array.from({ length: moduleCount }, (_, index) => {
+      const id = `signal-${index + 1}`;
+      return modules.find(item => item.id === id) || { id, state: "Starting...", health: "unknown" };
+    });
+    const center = { x: 450, y: 250 }, rx = 330, ry = 180, width = 126, height = 88;
+    const points = visibleModules.map((_, index) => {
+      const angle = -Math.PI / 2 + 2 * Math.PI * index / moduleCount;
+      return { x: center.x + rx * Math.cos(angle), y: center.y + ry * Math.sin(angle), angle };
+    });
+    const el = (name, attrs = {}) => {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      return node;
+    };
+    points.forEach((point, index) => {
+      const next = points[(index + 1) % points.length];
+      const nextAngle = index === points.length - 1 ? next.angle + 2 * Math.PI : next.angle;
+      const control = {
+        x: center.x + (rx + 40) * Math.cos((point.angle + nextAngle) / 2),
+        y: center.y + (ry + 40) * Math.sin((point.angle + nextAngle) / 2)
+      };
+      svg.append(el("path", {
+        class: "arrow",
+        d: `M ${point.x} ${point.y} Q ${control.x} ${control.y} ${next.x} ${next.y}`
+      }));
+    });
+    const host = el("g");
+    host.append(el("rect", { class: "node host", x: 380, y: 216, width: 140, height: 68, rx: 12 }));
+    const hostText = el("text", { x: 450, y: 242, "text-anchor": "middle" });
+    hostText.textContent = "Host event bus";
+    const hostSub = el("text", { class: "sub", x: 450, y: 262, "text-anchor": "middle" });
+    hostSub.textContent = active ? `${moduleCount} signals / trip` : "Waiting for run";
+    host.append(hostText, hostSub);
+    svg.append(host);
+    visibleModules.forEach((module, index) => {
+      const point = points[index], x = point.x - width / 2, y = point.y - height / 2;
+      const group = el("g");
+      group.append(el("rect", { class: "node", x, y, width, height, rx: 10 }));
+      const title = el("text", { x: point.x, y: y + 20, "text-anchor": "middle" });
+      title.textContent = module.id;
+      const status = el("text", { class: "state", x: point.x, y: y + 38, "text-anchor": "middle" });
+      status.textContent = `${module.health || "unknown"} / ${module.state}`;
+      status.style.fill = module.health === "healthy" ? "var(--green)" : "var(--yellow)";
+      const disabled = !active || module.state !== "Running";
+      const action = el("g", {
+        class: "kill-action", "data-kill": module.id, role: "button",
+        tabindex: disabled ? "-1" : "0", "aria-disabled": String(disabled),
+        "aria-label": `Kill ${module.id}`
+      });
+      action.append(el("rect", { x: point.x - 26, y: y + 49, width: 52, height: 24, rx: 6 }));
+      const killText = el("text", { x: point.x, y: y + 65, "text-anchor": "middle" });
+      killText.textContent = "Kill";
+      action.append(killText);
+      group.append(title, status, action);
+      svg.append(group);
+    });
   }
 
   function renderRuns(runs) {
@@ -325,11 +353,11 @@
       return;
     }
     target.replaceChildren(makeTable(
-      ["Run", "Started", "Status", "Payload", "Exchange interval", "Memory cap", "Format", "Result"],
+      ["Run", "Started", "Status", "Modules", "Payload", "Format", "Result"],
       runs.slice(0, 20).map(run => [
-        run.id, time(run.started_at_ms), run.status, `${run.config.payload_bytes} B`,
-        `${run.config.exchange_interval_ms} ms`, `${run.config.memory_mib} MiB`,
-        run.config.payload_format === "json" ? "JSON" : "Plain bytes", run.error || "-"
+        run.id, time(run.started_at_ms), run.status, run.config.module_count ?? 3,
+        `${run.config.payload_bytes} B`, run.config.payload_format === "json" ? "JSON" : "Plain bytes",
+        run.error || "-"
       ])
     ));
   }
@@ -355,9 +383,9 @@
       setMetric("latency", latest?.latest_latency_us == null ? "-" : fmt(latest.latest_latency_us / 1000), "ms");
       setMetric("rate", latest ? fmt(latest.exchanges_per_second) : "-", "/s");
       setMetric("rss", latest ? fmt(latest.rss_kb / 1024) : "-", "MiB");
-      setMetric("total", latest ? latest.exchanges_total.toLocaleString() : "0", "");
+      setMetric("total", latest ? (latest.trips_total ?? 0).toLocaleString() : "0", "");
       document.querySelector("#runMeta").textContent = displayRun
-        ? `Run ${displayRun.id} | started ${time(displayRun.started_at_ms)} | ${displayRun.config.payload_format === "json" ? "JSON" : "plain-byte"} payload ${displayRun.config.payload_bytes} B | ${displayRun.config.round_trips} round trips | health every ${displayRun.config.health_check_interval_secs}s | restarts ${displayRun.config.max_restarts_per_guest}/guest`
+        ? `Run ${displayRun.id} | ${displayRun.config.module_count ?? 3} signal modules | ${displayRun.config.round_trips} trips/module per batch | ${displayRun.config.payload_format === "json" ? "JSON" : "plain-byte"} payload ${displayRun.config.payload_bytes} B | health every ${displayRun.config.health_check_interval_secs}s | restarts ${displayRun.config.max_restarts_per_guest}/module`
         : "No active run";
       if (current?.error) message.textContent = current.error;
 

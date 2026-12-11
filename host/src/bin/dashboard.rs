@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use host::router::{Envelope, HOST_ID};
 use host::sandbox::{Sandbox, SandboxConfig};
+use host::signal;
 use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -41,6 +42,8 @@ enum PayloadFormat {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct RunConfig {
+    #[serde(default = "default_module_count")]
+    module_count: usize,
     payload_bytes: usize,
     #[serde(default)]
     payload_format: PayloadFormat,
@@ -62,6 +65,7 @@ struct RunConfig {
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
+            module_count: signal::DEFAULT_MODULE_COUNT,
             payload_bytes: 256,
             payload_format: PayloadFormat::Bytes,
             round_trips: default_round_trips(),
@@ -80,6 +84,12 @@ impl Default for RunConfig {
 
 impl RunConfig {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            (signal::MIN_MODULE_COUNT..=signal::MAX_MODULE_COUNT).contains(&self.module_count),
+            "module_count must be between {} and {}",
+            signal::MIN_MODULE_COUNT,
+            signal::MAX_MODULE_COUNT
+        );
         ensure!(
             (12..=1024).contains(&self.payload_bytes),
             "payload_bytes must be between 12 and 1024"
@@ -129,6 +139,10 @@ impl RunConfig {
     }
 }
 
+fn default_module_count() -> usize {
+    signal::DEFAULT_MODULE_COUNT
+}
+
 fn default_round_trips() -> u32 {
     3
 }
@@ -172,6 +186,8 @@ struct MetricSample {
     timestamp_ms: u128,
     latest_latency_us: Option<u128>,
     exchanges_total: u64,
+    #[serde(default)]
+    trips_total: u64,
     exchanges_per_second: f64,
     rss_kb: u64,
     cpu_ms: u64,
@@ -433,22 +449,19 @@ async fn kill_guest(
     State(state): State<AppState>,
     AxumPath(module_id): AxumPath<String>,
 ) -> Result<Json<RunActionResponse>, ApiError> {
-    if !matches!(module_id.as_str(), "ping" | "pong") {
-        return Err(ApiError {
-            status: StatusCode::BAD_REQUEST,
-            error: "module_id must be ping or pong".into(),
-        });
-    }
-    if !state
-        .current
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|run| run.status == "running")
-    {
+    let active_run = state.current.lock().await.clone();
+    let Some(run) = active_run.filter(|run| run.status == "running") else {
         return Err(ApiError {
             status: StatusCode::CONFLICT,
             error: "there is no active run".into(),
+        });
+    };
+    let valid_module = signal::module_ids(run.config.module_count)
+        .is_ok_and(|ids| ids.iter().any(|id| id == &module_id));
+    if !valid_module {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            error: "module_id is not part of the active signal ring".into(),
         });
     }
     let Some(control) = state.control.lock().await.as_ref().cloned() else {
@@ -476,40 +489,21 @@ enum StopReason {
     Duration,
 }
 
-async fn configure_rounds(supervisor: &Supervisor, rounds: u32, timeout: Duration) -> Result<()> {
-    let payload = rounds.to_le_bytes();
-    supervisor
-        .send_to_module(
-            "ping",
-            Envelope::new(HOST_ID, "ping", "configure_rounds", payload.to_vec()),
-        )
-        .await?;
-    wait_for_guest_message(
-        supervisor,
-        "ping",
-        "rounds_configured",
-        Some(&payload),
-        timeout,
-    )
-    .await?;
-    Ok(())
-}
-
 async fn check_guest_health(
     state: &AppState,
     supervisor: &Supervisor,
+    module_ids: &[String],
     timeout_ms: u64,
-    round_trips: u32,
     max_restarts: u32,
     restart_counts: &mut HashMap<String, u32>,
     health_states: &mut HashMap<String, &'static str>,
 ) -> Result<bool> {
     let mut recovered = false;
-    for module_id in ["ping", "pong"] {
+    for module_id in module_ids {
         let is_running = supervisor
             .list_modules()
             .into_iter()
-            .find(|module| module.id == module_id)
+            .find(|module| module.id == *module_id)
             .is_some_and(|module| module.state == ModuleState::Running);
         let probe = if is_running {
             probe_guest(supervisor, module_id, Duration::from_millis(timeout_ms)).await
@@ -518,17 +512,17 @@ async fn check_guest_health(
         };
         match probe {
             Ok(()) => {
-                health_states.insert(module_id.to_string(), "healthy");
+                health_states.insert(module_id.clone(), "healthy");
             }
             Err(error) => {
                 eprintln!("[HEALTH] {module_id} is unhealthy: {error:#}");
-                health_states.insert(module_id.to_string(), "unhealthy");
+                health_states.insert(module_id.clone(), "unhealthy");
                 restart_guest(
                     state,
                     supervisor,
                     module_id,
+                    module_ids,
                     timeout_ms,
-                    round_trips,
                     max_restarts,
                     restart_counts,
                     health_states,
@@ -600,8 +594,8 @@ async fn restart_guest(
     state: &AppState,
     supervisor: &Supervisor,
     module_id: &str,
+    module_ids: &[String],
     timeout_ms: u64,
-    round_trips: u32,
     max_restarts: u32,
     restart_counts: &mut HashMap<String, u32>,
     health_states: &mut HashMap<String, &'static str>,
@@ -630,21 +624,19 @@ async fn restart_guest(
 
         let backoff_ms = 100u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        let path = state.wasm_dir.join(format!("guest_{module_id}.wasm"));
+        let path = state.wasm_dir.join("guest_signal.wasm");
         match supervisor
             .spawn_module(ModuleSpec::from_path(module_id, path))
             .await
         {
             Ok(_) => {
                 let ready = async {
-                    if module_id == "ping" {
-                        configure_rounds(
-                            supervisor,
-                            round_trips,
-                            Duration::from_millis(timeout_ms),
-                        )
-                        .await?;
-                    }
+                    signal::configure_ring(
+                        supervisor,
+                        module_ids,
+                        Duration::from_millis(timeout_ms),
+                    )
+                    .await?;
                     probe_guest(supervisor, module_id, Duration::from_millis(timeout_ms)).await
                 }
                 .await;
@@ -687,33 +679,37 @@ async fn run_workload(
     };
     let sandbox = Sandbox::new(sandbox_config)?;
     let supervisor = Arc::new(Supervisor::new(sandbox));
-    for name in ["ping", "pong"] {
-        let path = state.wasm_dir.join(format!("guest_{name}.wasm"));
+    let module_ids = signal::module_ids(config.module_count)?;
+    for module_id in &module_ids {
+        let path = state.wasm_dir.join("guest_signal.wasm");
         supervisor
-            .spawn_module(ModuleSpec::from_path(name, path))
+            .spawn_module(ModuleSpec::from_path(module_id, path))
             .await?;
     }
-    configure_rounds(
+    signal::configure_ring(
         &supervisor,
-        config.round_trips,
+        &module_ids,
         Duration::from_millis(config.call_timeout_ms),
     )
     .await?;
 
     let payload = match config.payload_format {
-        PayloadFormat::Bytes => WorkloadPayload::Bytes(vec![b'a'; config.payload_bytes]),
-        PayloadFormat::Json => WorkloadPayload::Json(json_payload(config.payload_bytes)?),
+        PayloadFormat::Bytes => vec![b'a'; config.payload_bytes],
+        PayloadFormat::Json => serde_json::to_vec(&json_payload(config.payload_bytes)?)?,
     };
-    let mut restart_counts = HashMap::from([("ping".to_string(), 0), ("pong".to_string(), 0)]);
-    let mut health_states = HashMap::from([
-        ("ping".to_string(), "healthy"),
-        ("pong".to_string(), "healthy"),
-    ]);
+    let mut restart_counts = module_ids
+        .iter()
+        .map(|module_id| (module_id.clone(), 0))
+        .collect::<HashMap<_, _>>();
+    let mut health_states = module_ids
+        .iter()
+        .map(|module_id| (module_id.clone(), "healthy"))
+        .collect::<HashMap<_, _>>();
     check_guest_health(
         &state,
         &supervisor,
+        &module_ids,
         config.call_timeout_ms,
-        config.round_trips,
         config.max_restarts_per_guest,
         &mut restart_counts,
         &mut health_states,
@@ -728,6 +724,7 @@ async fn run_workload(
             timestamp_ms: now_ms(),
             latest_latency_us: None,
             exchanges_total: 0,
+            trips_total: 0,
             exchanges_per_second: 0.0,
             rss_kb,
             cpu_ms,
@@ -751,6 +748,7 @@ async fn run_workload(
     let auto_stop = (config.auto_stop_minutes > 0)
         .then(|| started + Duration::from_secs(config.auto_stop_minutes * 60));
     let mut exchanges_total = 0u64;
+    let mut trips_total = 0u64;
     let mut previous_exchanges = 0u64;
     let mut previous_sample = Instant::now();
     let mut previous_cpu_ms = cpu_ms;
@@ -766,8 +764,8 @@ async fn run_workload(
                             &state,
                             &supervisor,
                             &module_id,
+                            &module_ids,
                             config.call_timeout_ms,
-                            config.round_trips,
                             config.max_restarts_per_guest,
                             &mut restart_counts,
                             &mut health_states,
@@ -784,12 +782,17 @@ async fn run_workload(
                 }
             } => break 'run Ok(StopReason::Duration),
             _ = exchange_timer.tick() => {
-                let exchange_future = exchange(
-                    &supervisor,
-                    &payload,
-                    config.round_trips,
-                    Duration::from_millis(config.call_timeout_ms),
-                );
+                let exchange_future = async {
+                    signal::exchange(
+                        &supervisor,
+                        &module_ids,
+                        config.round_trips,
+                        &payload,
+                        Duration::from_millis(config.call_timeout_ms),
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)
+                };
                 tokio::pin!(exchange_future);
                 let mut pending_kill = None;
                 let mut stop_after_exchange = false;
@@ -815,8 +818,8 @@ async fn run_workload(
                         &state,
                         &supervisor,
                         &module_id,
+                        &module_ids,
                         config.call_timeout_ms,
-                        config.round_trips,
                         config.max_restarts_per_guest,
                         &mut restart_counts,
                         &mut health_states,
@@ -824,16 +827,18 @@ async fn run_workload(
                 }
                 match result {
                     Ok(latency) => {
-                        latest_latency_us = Some(latency);
+                        latest_latency_us = Some(latency.as_micros());
                         exchanges_total += 1;
+                        trips_total +=
+                            (module_ids.len() as u64).saturating_mul(config.round_trips as u64);
                     }
                     Err(error) => {
                         eprintln!("[DASHBOARD] exchange failed; probing guests: {error:#}");
                         let recovered = check_guest_health(
                             &state,
                             &supervisor,
+                            &module_ids,
                             config.call_timeout_ms,
-                            config.round_trips,
                             config.max_restarts_per_guest,
                             &mut restart_counts,
                             &mut health_states,
@@ -848,8 +853,8 @@ async fn run_workload(
                 check_guest_health(
                     &state,
                     &supervisor,
+                    &module_ids,
                     config.call_timeout_ms,
-                    config.round_trips,
                     config.max_restarts_per_guest,
                     &mut restart_counts,
                     &mut health_states,
@@ -866,6 +871,7 @@ async fn run_workload(
                     timestamp_ms: now_ms(),
                     latest_latency_us,
                     exchanges_total,
+                    trips_total,
                     exchanges_per_second: (exchanges_total - previous_exchanges) as f64 / elapsed,
                     rss_kb,
                     cpu_ms,
@@ -898,6 +904,7 @@ async fn run_workload(
             }
         }
     }
+    supervisor.shutdown().await;
     let (rss_kb, cpu_ms, threads) = process_stats();
     let elapsed = previous_sample.elapsed().as_secs_f64().max(0.001);
     record_sample(
@@ -908,6 +915,7 @@ async fn run_workload(
             timestamp_ms: now_ms(),
             latest_latency_us,
             exchanges_total,
+            trips_total,
             exchanges_per_second: (exchanges_total - previous_exchanges) as f64 / elapsed,
             rss_kb,
             cpu_ms,
@@ -919,11 +927,6 @@ async fn run_workload(
     .await?;
     let stop_reason = stop_reason?;
     Ok(stop_reason)
-}
-
-enum WorkloadPayload {
-    Bytes(Vec<u8>),
-    Json(JsonPayload),
 }
 
 fn module_metrics(
@@ -975,54 +978,6 @@ fn json_payload(size: usize) -> Result<JsonPayload> {
         serialized.len()
     );
     Ok(object)
-}
-
-async fn exchange(
-    supervisor: &Supervisor,
-    payload: &WorkloadPayload,
-    rounds: u32,
-    timeout: Duration,
-) -> Result<u128> {
-    let started = Instant::now();
-    let exchange_timeout = timeout.saturating_mul(rounds.saturating_mul(2).saturating_add(2));
-    match payload {
-        WorkloadPayload::Bytes(bytes) => {
-            supervisor
-                .send_to_module(
-                    "ping",
-                    Envelope::new(HOST_ID, "ping", "start", bytes.clone()),
-                )
-                .await?;
-            let done = wait_for_guest_message(supervisor, "ping", "done", None, exchange_timeout)
-                .await
-                .context("waiting for ping-pong response")?;
-            let mut transformed = bytes.to_ascii_uppercase();
-            transformed.extend_from_slice(b"!!!");
-            let mut expected = format!("count={rounds};").into_bytes();
-            expected.extend_from_slice(&transformed);
-            ensure!(done.payload == expected, "invalid ping-pong response");
-        }
-        WorkloadPayload::Json(object) => {
-            let payload = serde_json::to_vec(object).context("could not serialize JSON payload")?;
-            supervisor
-                .send_to_module(
-                    "ping",
-                    Envelope::new(HOST_ID, "ping", "json_start", payload),
-                )
-                .await?;
-            let done =
-                wait_for_guest_message(supervisor, "ping", "json_done", None, exchange_timeout)
-                    .await
-                    .context("waiting for JSON ping-pong response")?;
-            let returned: JsonPayload =
-                serde_json::from_slice(&done.payload).context("module returned invalid JSON")?;
-            ensure!(
-                returned == *object,
-                "JSON payload changed during guest exchange"
-            );
-        }
-    }
-    Ok(started.elapsed().as_micros())
 }
 
 async fn record_sample(
@@ -1214,6 +1169,11 @@ mod tests {
     #[test]
     fn invalid_resource_and_workload_limits_are_rejected() {
         let mut config = RunConfig::default();
+        config.module_count = signal::MIN_MODULE_COUNT - 1;
+        assert!(config.validate().is_err());
+        config.module_count = signal::MAX_MODULE_COUNT + 1;
+        assert!(config.validate().is_err());
+        config.module_count = signal::DEFAULT_MODULE_COUNT;
         config.memory_mib = 0;
         assert!(config.validate().is_err());
         config.memory_mib = 64;
@@ -1255,6 +1215,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.payload_format, PayloadFormat::Bytes);
+        assert_eq!(config.module_count, signal::DEFAULT_MODULE_COUNT);
         assert_eq!(config.round_trips, 3);
         assert_eq!(config.health_check_interval_secs, 5);
         assert_eq!(config.max_restarts_per_guest, 3);
@@ -1271,7 +1232,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guest_accepts_round_configuration_and_heartbeat() {
+    async fn guest_accepts_heartbeat() {
         let sandbox = Sandbox::new(SandboxConfig::default()).unwrap();
         let supervisor = Supervisor::new(sandbox);
         supervisor
@@ -1279,9 +1240,6 @@ mod tests {
             .await
             .unwrap();
 
-        configure_rounds(&supervisor, 1000, Duration::from_secs(2))
-            .await
-            .unwrap();
         probe_guest(&supervisor, "ping", Duration::from_secs(2))
             .await
             .unwrap();

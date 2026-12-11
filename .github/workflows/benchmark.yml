@@ -18,6 +18,11 @@ on:
         required: true
         type: number
         default: 1000
+      signal_modules:
+        description: Signal ring module count (2–16)
+        required: true
+        type: number
+        default: 3
   workflow_call:
     inputs:
       message_sizes:
@@ -35,6 +40,11 @@ on:
         required: false
         type: number
         default: 1000
+      signal_modules:
+        description: Signal ring module count (2–16)
+        required: false
+        type: number
+        default: 3
 
 permissions:
   contents: read
@@ -70,12 +80,14 @@ jobs:
           MESSAGE_SIZES: ${{ inputs.message_sizes }}
           ITERATIONS: ${{ inputs.iterations }}
           THROUGHPUT_EXCHANGES: ${{ inputs.throughput_exchanges }}
+          SIGNAL_MODULES: ${{ inputs.signal_modules }}
         run: |
           mkdir -p benchmark-output
           cargo run --release -p host --bin benchmark -- \
             --message-sizes "$MESSAGE_SIZES" \
             --iterations "$ITERATIONS" \
             --throughput-exchanges "$THROUGHPUT_EXCHANGES" \
+            --signal-modules "$SIGNAL_MODULES" \
             --out benchmark-output/report.html \
             --json-out benchmark-output/results.json
 

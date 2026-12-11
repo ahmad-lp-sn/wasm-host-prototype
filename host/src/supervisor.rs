@@ -293,9 +293,37 @@ impl Supervisor {
             let _ = handle.await;
         }
         self.router.unregister(module_id);
+        shared.control.memory_bytes.store(0, Ordering::Relaxed);
         shared.set_state(ModuleState::Killed);
         log!("[SUPERVISOR] killed module {module_id}");
         Ok(())
+    }
+
+    /// Cancels every remaining guest and waits for its Wasmtime store to be dropped.
+    pub async fn shutdown(&self) {
+        let modules = {
+            let mut modules = self.modules.lock().unwrap();
+            modules
+                .iter_mut()
+                .filter_map(|(id, entry)| {
+                    entry.stop_tx.take();
+                    entry.shared.control.kill.store(true, Ordering::Relaxed);
+                    entry
+                        .handle
+                        .take()
+                        .map(|handle| (id.clone(), entry.shared.clone(), handle))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, shared, handle) in modules {
+            handle.abort();
+            let _ = handle.await;
+            self.router.unregister(&id);
+            shared.control.memory_bytes.store(0, Ordering::Relaxed);
+            if shared.state() == ModuleState::Running {
+                shared.set_state(ModuleState::Stopped);
+            }
+        }
     }
 
     pub fn list_modules(&self) -> Vec<ModuleStatus> {
@@ -333,6 +361,23 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.bus_task.abort();
+        let modules = self.modules.get_mut().unwrap();
+        for (id, entry) in modules {
+            entry.stop_tx.take();
+            entry.shared.control.kill.store(true, Ordering::Relaxed);
+            if let Some(handle) = entry.handle.take() {
+                handle.abort();
+            }
+            self.router.unregister(id);
+            entry
+                .shared
+                .control
+                .memory_bytes
+                .store(0, Ordering::Relaxed);
+            if entry.shared.state() == ModuleState::Running {
+                entry.shared.set_state(ModuleState::Stopped);
+            }
+        }
     }
 }
 
@@ -362,7 +407,9 @@ async fn run_module(
             }
         }
     };
+    drop(guest);
     router.unregister(&id);
+    shared.control.memory_bytes.store(0, Ordering::Relaxed);
     shared.set_state(final_state);
 }
 
@@ -514,6 +561,7 @@ mod tests {
         sup.kill_module("hang").await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(state_of(&sup, "hang"), ModuleState::Killed);
+        assert_eq!(sup.list_modules()[0].memory_bytes, 0);
         assert!(!sup.router().is_registered("hang"));
 
         sup.spawn_module(ModuleSpec::from_bytes("hang", echo_wat()))
@@ -523,6 +571,26 @@ mod tests {
             .await
             .unwrap();
         assert!(sup.recv_host(Duration::from_secs(2)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_running_guests_and_releases_memory() {
+        let sup = supervisor();
+        sup.spawn_module(ModuleSpec::from_bytes("hang", hang_wat()))
+            .await
+            .unwrap();
+        sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", vec![]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(sup.list_modules()[0].memory_bytes > 0);
+
+        sup.shutdown().await;
+
+        let status = sup.list_modules().into_iter().next().unwrap();
+        assert_eq!(status.state, ModuleState::Stopped);
+        assert_eq!(status.memory_bytes, 0);
+        assert!(!sup.router().is_registered("hang"));
     }
 
     #[tokio::test]

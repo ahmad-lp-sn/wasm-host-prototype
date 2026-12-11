@@ -65,7 +65,7 @@ footer{color:var(--mute);font-size:.8rem;text-align:center;padding:10px 0 24px}
 
 <section>
   <h2>Compare</h2>
-  <p class="desc">Tap a canvas to inspect values. Peer latency before / during / after a runaway module, and how latency scales with payload size.</p>
+  <p class="desc">Tap a canvas to inspect values. Compare legacy ping/pong responsiveness and payload scaling with dynamic signal-ring trips.</p>
   <div class="row"><b>Responsiveness (CDF)</b></div>
   <canvas id="respCanvas"></canvas>
   <div class="legend" id="respLegend"></div>
@@ -85,7 +85,7 @@ footer{color:var(--mute);font-size:.8rem;text-align:center;padding:10px 0 24px}
 
 <section>
   <h2>Per-module accounting</h2>
-  <p class="desc">Busy = wall-clock time spent inside guest calls (updated every epoch tick, so a spinning module shows ~100% CPU). Memory is the guest's linear memory. Counters reset when a module id is respawned; the table shows the last instance.</p>
+  <p class="desc">Busy = wall-clock time spent inside guest calls (updated every epoch tick, so a spinning module shows ~100% CPU). Memory is the guest's active linear memory. Current memory resets to zero when a guest is killed or stopped; peak memory remains for comparison.</p>
   <div class="tbl"><table id="modTable"></table></div>
 </section>
 
@@ -223,11 +223,15 @@ const table = (el, head, rows) => {
 /* ---------- header, KPIs, insights ---------- */
 const when = new Date(D.meta.generated_unix * 1000).toLocaleString();
 const largestPayload = Math.max(...D.meta.message_sizes);
-$("meta").textContent = `${D.meta.os}/${D.meta.arch} · ${D.meta.cpus} CPUs · ${D.meta.iterations} samples/series · message sizes ${D.meta.message_sizes.map(n => `${n} B`).join(", ")} · throughput ${D.meta.throughput_exchanges} exchanges × ${D.meta.throughput_runs || 1} run(s)/size (${D.meta.throughput_warmup_exchanges_per_size || 0} warm-up/size) · epoch tick ${D.meta.epoch_ms} ms · generated ${when}`;
+$("meta").textContent = `${D.meta.os}/${D.meta.arch} · ${D.meta.cpus} CPUs · ${D.meta.iterations} samples/series · signal ring ${D.meta.signal_modules || 3} modules · message sizes ${D.meta.message_sizes.map(n => `${n} B`).join(", ")} · throughput ${D.meta.throughput_exchanges} exchanges × ${D.meta.throughput_runs || 1} run(s)/size (${D.meta.throughput_warmup_exchanges_per_size || 0} warm-up/size) · epoch tick ${D.meta.epoch_ms} ms · generated ${when}`;
 const sc = n => (D.scalars.find(s => s.name === `${n} (${largestPayload} B)`) || { value: 0 }).value;
 const jsonSc = n => (D.scalars.find(s => s.name === `JSON ${n} (${largestPayload} B)`) || { value: 0 }).value;
 const rt = S("roundtrip").st, kill = S("kill").st, spawn = S("spawn").st;
 const dur = S("resp_during").st, bef = S("resp_before").st, aft = S("resp_after").st;
+const signalTrip = S(`signal_${largestPayload}`).st;
+const signalRestart = S("signal_kill_restart").st;
+const scalar = name => D.scalars.find(s => s.name === name)?.value || 0;
+const fmtDeltaKb = kb => `${kb > 0 ? "+" : ""}${kb.toFixed(0)} KiB`;
 const throughputRunNote = D.meta.throughput_runs > 1
   ? "Compare the slowest/fastest run values and repeat for stable comparisons."
   : "This report has one timed run per size; repeat it to assess run-to-run variation.";
@@ -240,6 +244,8 @@ const kpis = [
   ["Per-hop latency (est.)", fmtUs(rt.p50 / 8), "p50 / 8 routed hops"],
   ["Kill runaway p50", fmtUs(kill.p50), `max ${fmtUs(kill.max)}`],
   ["Spawn p50", fmtUs(spawn.p50), "read+compile+instantiate"],
+  ["Signal trip p50", fmtUs(signalTrip.p50), `${D.meta.signal_modules || 3} origins / trip`],
+  ["Signal kill + restart p50", fmtUs(signalRestart.p50), "includes ring reconfiguration"],
   ["Throughput (bytes)", fmtNum(sc("Module deliveries / second")) + " module msg/s", fmtNum(sc("Exchanges / second")) + " exchanges/s"],
   ...(hasJsonWorkload ? [["Throughput (JSON)", fmtNum(jsonSc("exchanges / second")) + " exchanges/s", `same ${largestPayload} B serialized payload`]] : []),
   ["Peak RSS", fmtKb(D.process.peak_rss_kb), `${D.process.threads} threads at end`],
@@ -250,10 +256,12 @@ const ratio = dur.p50 / bef.p50;
 const hang = D.modules.find(m => m.id === "hang");
 $("insights").innerHTML = [
   `A full 8-message ping-pong exchange takes <b>${fmtUs(rt.p50)}</b> at the median (<b>${fmtUs(rt.p99)}</b> p99), roughly ${fmtUs(rt.p50 / 8)} per routed hop including the Wasm call.`,
+  `A signal-ring trip completes one signal from each of ${D.meta.signal_modules || 3} modules; each signal visits all other modules once and returns to its origin. At ${largestPayload} B the batch p50 is <b>${fmtUs(signalTrip.p50)}</b> (p99 ${fmtUs(signalTrip.p99)}).`,
   `Peers stay responsive while a module spins in an infinite loop: median exchange latency is ${fmtUs(dur.p50)} during the hang vs ${fmtUs(bef.p50)} before (<b>${ratio.toFixed(2)}×</b>, ${ratio <= 1.5 ? "no meaningful slowdown" : "some slowdown"}), and ${fmtUs(aft.p50)} after the kill.`,
   `A runaway module is preempted in <b>${fmtUs(kill.p50)}</b> (p50) / ${fmtUs(kill.max)} (max), far below the 2 s requirement.`,
   hang ? `The last <code>hang</code> instance burned ${fmtUs(hang.busy_us)} of guest time before being killed and held ${fmtBytes(hang.peak_memory_bytes)} of linear memory.` : "",
   `Process peak RSS was ${fmtKb(D.process.peak_rss_kb)}; sandboxed guests use ${D.modules.map(m => `${m.id} ${fmtBytes(m.peak_memory_bytes)}`).join(", ")} of linear memory.`,
+  `Across repeated signal-module kill/restart cycles, max/final RSS change was ${fmtDeltaKb(scalar("Signal kill/restart RSS delta (max)"))} / ${fmtDeltaKb(scalar("Signal kill/restart RSS delta (final)"))}. RSS may stay at the allocator's high-water mark; guest current-memory counters should return to zero at kill.`,
   `Throughput counts sequential full exchanges: each one waits for the ping-pong to finish and routes 8 messages (7 guest-module deliveries), so exchanges/s is not bytes/s. Fixed routing and scheduling costs can dominate at these payload sizes, so the rate need not fall as payload size grows. The earlier runner used one timed pass in configured order without per-size warm-up; a single higher rate for a larger payload may reflect that run-order/warm-state bias or normal variation, not prove that larger messages are faster. ${throughputRunNote}`,
   jsonWorkloadNote,
 ].filter(Boolean).map(t => `<li>${t}</li>`).join("");
