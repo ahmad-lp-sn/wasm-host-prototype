@@ -18,6 +18,7 @@ use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex};
+use wasmtime::Module;
 
 const PAGE: &str = include_str!("../../../dashboard/index.html");
 const MAX_SAMPLES: usize = 10_000;
@@ -492,24 +493,30 @@ enum StopReason {
     Duration,
 }
 
-async fn check_guest_health(
-    state: &AppState,
-    supervisor: &Supervisor,
-    module_ids: &[String],
-    timeout_ms: u64,
+struct GuestRecovery<'a> {
+    supervisor: &'a Supervisor,
+    module_ids: &'a [String],
+    module: &'a Module,
+    wasm_bytes: u64,
+    timeout: Duration,
     max_restarts: u32,
+}
+
+async fn check_guest_health(
+    recovery: &GuestRecovery<'_>,
     restart_counts: &mut HashMap<String, u32>,
     health_states: &mut HashMap<String, &'static str>,
 ) -> Result<bool> {
     let mut recovered = false;
-    for module_id in module_ids {
-        let is_running = supervisor
+    for module_id in recovery.module_ids {
+        let is_running = recovery
+            .supervisor
             .list_modules()
             .into_iter()
             .find(|module| module.id == *module_id)
             .is_some_and(|module| module.state == ModuleState::Running);
         let probe = if is_running {
-            probe_guest(supervisor, module_id, Duration::from_millis(timeout_ms)).await
+            probe_guest(recovery.supervisor, module_id, recovery.timeout).await
         } else {
             Err(anyhow::anyhow!("module is not running"))
         };
@@ -520,17 +527,7 @@ async fn check_guest_health(
             Err(error) => {
                 eprintln!("[HEALTH] {module_id} is unhealthy: {error:#}");
                 health_states.insert(module_id.clone(), "unhealthy");
-                restart_guest(
-                    state,
-                    supervisor,
-                    module_id,
-                    module_ids,
-                    timeout_ms,
-                    max_restarts,
-                    restart_counts,
-                    health_states,
-                )
-                .await?;
+                restart_guest(recovery, module_id, restart_counts, health_states).await?;
                 recovered = true;
             }
         }
@@ -594,23 +591,21 @@ async fn wait_for_guest_message(
 }
 
 async fn restart_guest(
-    state: &AppState,
-    supervisor: &Supervisor,
+    recovery: &GuestRecovery<'_>,
     module_id: &str,
-    module_ids: &[String],
-    timeout_ms: u64,
-    max_restarts: u32,
     restart_counts: &mut HashMap<String, u32>,
     health_states: &mut HashMap<String, &'static str>,
 ) -> Result<()> {
     loop {
-        let module_state = supervisor
+        let module_state = recovery
+            .supervisor
             .list_modules()
             .into_iter()
             .find(|module| module.id == module_id)
             .map(|module| module.state);
         if module_state == Some(ModuleState::Running) {
-            supervisor
+            recovery
+                .supervisor
                 .kill_module(module_id)
                 .await
                 .with_context(|| format!("could not stop unhealthy guest {module_id}"))?;
@@ -618,8 +613,9 @@ async fn restart_guest(
 
         let attempts = restart_counts.entry(module_id.to_string()).or_default();
         ensure!(
-            *attempts < max_restarts,
-            "guest {module_id} exhausted its restart budget ({max_restarts})"
+            *attempts < recovery.max_restarts,
+            "guest {module_id} exhausted its restart budget ({})",
+            recovery.max_restarts
         );
         *attempts += 1;
         let attempt = *attempts;
@@ -627,20 +623,24 @@ async fn restart_guest(
 
         let backoff_ms = 100u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        let path = state.wasm_dir.join("guest_signal.wasm");
-        match supervisor
-            .spawn_module(ModuleSpec::from_path(module_id, path))
+        match recovery
+            .supervisor
+            .spawn_module(ModuleSpec::from_compiled(
+                module_id,
+                recovery.module.clone(),
+                recovery.wasm_bytes,
+            ))
             .await
         {
             Ok(_) => {
                 let ready = async {
                     signal::configure_ring(
-                        supervisor,
-                        module_ids,
-                        Duration::from_millis(timeout_ms),
+                        recovery.supervisor,
+                        recovery.module_ids,
+                        recovery.timeout,
                     )
                     .await?;
-                    probe_guest(supervisor, module_id, Duration::from_millis(timeout_ms)).await
+                    probe_guest(recovery.supervisor, module_id, recovery.timeout).await
                 }
                 .await;
                 match ready {
@@ -681,13 +681,25 @@ async fn run_workload(
         ..SandboxConfig::default()
     };
     let sandbox = Sandbox::new(sandbox_config)?;
+    let path = state.wasm_dir.join("guest_signal.wasm");
+    let wasm = tokio::fs::read(&path)
+        .await
+        .with_context(|| format!("could not read signal guest {}", path.display()))?;
+    let wasm_bytes = wasm.len() as u64;
+    let module = sandbox
+        .compile(&wasm)
+        .map_err(|error| anyhow::anyhow!("could not compile signal guest: {error:#}"))?;
+    drop(wasm);
     let supervisor = Arc::new(Supervisor::new(sandbox));
     supervisor.set_trace_enabled(config.message_trace_enabled);
     let module_ids = signal::module_ids(config.module_count)?;
     for module_id in &module_ids {
-        let path = state.wasm_dir.join("guest_signal.wasm");
         supervisor
-            .spawn_module(ModuleSpec::from_path(module_id, path))
+            .spawn_module(ModuleSpec::from_compiled(
+                module_id,
+                module.clone(),
+                wasm_bytes,
+            ))
             .await?;
     }
     signal::configure_ring(
@@ -709,16 +721,15 @@ async fn run_workload(
         .iter()
         .map(|module_id| (module_id.clone(), "healthy"))
         .collect::<HashMap<_, _>>();
-    check_guest_health(
-        &state,
-        &supervisor,
-        &module_ids,
-        config.call_timeout_ms,
-        config.max_restarts_per_guest,
-        &mut restart_counts,
-        &mut health_states,
-    )
-    .await?;
+    let recovery = GuestRecovery {
+        supervisor: &supervisor,
+        module_ids: &module_ids,
+        module: &module,
+        wasm_bytes,
+        timeout: Duration::from_millis(config.call_timeout_ms),
+        max_restarts: config.max_restarts_per_guest,
+    };
+    check_guest_health(&recovery, &mut restart_counts, &mut health_states).await?;
     let (rss_kb, cpu_ms, threads) = process_stats();
     record_sample(
         &state.data_dir,
@@ -765,12 +776,8 @@ async fn run_workload(
                     Some(RunCommand::Kill(module_id)) => {
                         health_states.insert(module_id.clone(), "recovering");
                         restart_guest(
-                            &state,
-                            &supervisor,
+                            &recovery,
                             &module_id,
-                            &module_ids,
-                            config.call_timeout_ms,
-                            config.max_restarts_per_guest,
                             &mut restart_counts,
                             &mut health_states,
                         ).await?;
@@ -819,12 +826,8 @@ async fn run_workload(
                 if let Some(module_id) = pending_kill {
                     health_states.insert(module_id.clone(), "recovering");
                     restart_guest(
-                        &state,
-                        &supervisor,
+                        &recovery,
                         &module_id,
-                        &module_ids,
-                        config.call_timeout_ms,
-                        config.max_restarts_per_guest,
                         &mut restart_counts,
                         &mut health_states,
                     ).await?;
@@ -839,11 +842,7 @@ async fn run_workload(
                     Err(error) => {
                         eprintln!("[DASHBOARD] exchange failed; probing guests: {error:#}");
                         let recovered = check_guest_health(
-                            &state,
-                            &supervisor,
-                            &module_ids,
-                            config.call_timeout_ms,
-                            config.max_restarts_per_guest,
+                            &recovery,
                             &mut restart_counts,
                             &mut health_states,
                         ).await?;
@@ -855,11 +854,7 @@ async fn run_workload(
             }
             _ = health_timer.tick() => {
                 check_guest_health(
-                    &state,
-                    &supervisor,
-                    &module_ids,
-                    config.call_timeout_ms,
-                    config.max_restarts_per_guest,
+                    &recovery,
                     &mut restart_counts,
                     &mut health_states,
                 ).await?;

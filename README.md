@@ -73,6 +73,8 @@ running directly on a non-Linux host.
 The host validates settings before creating the sandbox. Telemetry storage is bounded: the
 dashboard retains at most 10,000 samples, compacts the JSONL file after it
 exceeds 8 MiB, and keeps at most 100 run records.
+The dashboard compiles the signal guest once per run and reuses that compiled module when it
+restarts a killed or unhealthy guest, avoiding repeated compilation during recovery.
 
 In-memory message tracing is disabled by default. Enable “Retain recent message trace” for a
 dashboard run, or call `Supervisor::set_trace_enabled(true)` in library users that need

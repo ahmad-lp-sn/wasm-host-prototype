@@ -9,6 +9,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use wasmtime::Module;
 
 use crate::router::{Envelope, Router, RouterError, HOST_BUS_ID, HOST_ID};
 use crate::sandbox::{ModuleControl, Sandbox};
@@ -37,6 +38,7 @@ pub type Result<T> = std::result::Result<T, SupervisorError>;
 pub enum ModuleSource {
     Path(PathBuf),
     Bytes(Vec<u8>),
+    Compiled { module: Module, wasm_bytes: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +59,14 @@ impl ModuleSpec {
         Self {
             id: id.into(),
             source: ModuleSource::Bytes(bytes.into()),
+        }
+    }
+
+    /// Creates a spec from a module already compiled by the target sandbox.
+    pub fn from_compiled(id: impl Into<String>, module: Module, wasm_bytes: u64) -> Self {
+        Self {
+            id: id.into(),
+            source: ModuleSource::Compiled { module, wasm_bytes },
         }
     }
 }
@@ -174,16 +184,26 @@ impl Supervisor {
             return Err(SupervisorError::DuplicateModule(id));
         }
 
-        let bytes = match spec.source {
-            ModuleSource::Bytes(bytes) => bytes,
-            ModuleSource::Path(path) => tokio::fs::read(&path)
-                .await
-                .map_err(|e| load_err(&format!("{}: {e}", path.display())))?,
+        let (module, wasm_bytes) = match spec.source {
+            ModuleSource::Bytes(bytes) => {
+                let module = self
+                    .sandbox
+                    .compile(&bytes)
+                    .map_err(|e| load_err(&format!("{e:#}")))?;
+                (module, bytes.len() as u64)
+            }
+            ModuleSource::Path(path) => {
+                let bytes = tokio::fs::read(&path)
+                    .await
+                    .map_err(|e| load_err(&format!("{}: {e}", path.display())))?;
+                let module = self
+                    .sandbox
+                    .compile(&bytes)
+                    .map_err(|e| load_err(&format!("{e:#}")))?;
+                (module, bytes.len() as u64)
+            }
+            ModuleSource::Compiled { module, wasm_bytes } => (module, wasm_bytes),
         };
-        let module = self
-            .sandbox
-            .compile(&bytes)
-            .map_err(|e| load_err(&format!("{e:#}")))?;
 
         let control = Arc::new(ModuleControl::default());
         let guest = self
@@ -195,7 +215,7 @@ impl Supervisor {
         let shared = Arc::new(Shared {
             state: Mutex::new(ModuleState::Running),
             received: AtomicU64::new(0),
-            wasm_bytes: bytes.len() as u64,
+            wasm_bytes,
             control,
         });
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -576,6 +596,42 @@ mod tests {
             .await
             .unwrap();
         assert!(sup.recv_host(Duration::from_secs(2)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn compiled_module_can_be_reused_across_guest_restarts() {
+        let sup = supervisor();
+        let wat = echo_wat();
+        let module = sup.sandbox.compile(wat.as_bytes()).unwrap();
+        let wasm_bytes = wat.len() as u64;
+
+        for generation in 0..3 {
+            sup.spawn_module(ModuleSpec::from_compiled(
+                "echo",
+                module.clone(),
+                wasm_bytes,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(sup.list_modules()[0].wasm_bytes, wasm_bytes);
+
+            sup.send_to_module(
+                "echo",
+                Envelope::new(HOST_ID, "echo", "echo", b"reused".to_vec()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                sup.recv_host(Duration::from_secs(2)).await.unwrap().payload,
+                b"reused"
+            );
+
+            if generation < 2 {
+                sup.kill_module("echo").await.unwrap();
+                assert_eq!(sup.list_modules()[0].memory_bytes, 0);
+            }
+        }
+        sup.shutdown().await;
     }
 
     #[tokio::test]
