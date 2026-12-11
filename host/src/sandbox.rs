@@ -284,7 +284,7 @@ fn send_message(
 
     let state = caller.data();
     let envelope = Envelope::new(state.id.clone(), to, kind, payload);
-    match state.router.route(envelope) {
+    match state.router.route_guest(envelope) {
         Ok(()) => {
             state.control.sent.fetch_add(1, Ordering::Relaxed);
             SEND_OK

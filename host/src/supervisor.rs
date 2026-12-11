@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::router::{Envelope, Router, RouterError, HOST_ID};
+use crate::router::{Envelope, Router, RouterError, HOST_BUS_ID, HOST_ID};
 use crate::sandbox::{ModuleControl, Sandbox};
 
 const INBOX_CAPACITY: usize = 64;
@@ -114,6 +114,7 @@ struct ModuleEntry {
 pub struct Supervisor {
     sandbox: Arc<Sandbox>,
     router: Router,
+    bus_task: JoinHandle<()>,
     modules: Mutex<HashMap<String, ModuleEntry>>,
     host_inbox: tokio::sync::Mutex<mpsc::Receiver<Envelope>>,
 }
@@ -124,9 +125,21 @@ impl Supervisor {
         let host_inbox = router
             .register(HOST_ID, 1024)
             .expect("fresh router has no endpoints");
+        let mut bus_inbox = router
+            .register(HOST_BUS_ID, 1024)
+            .expect("fresh router has no endpoints");
+        let bus_router = router.clone();
+        let bus_task = tokio::spawn(async move {
+            while let Some(envelope) = bus_inbox.recv().await {
+                if let Err(error) = bus_router.route(envelope) {
+                    log!("[BUS] forwarding failed: {error}");
+                }
+            }
+        });
         Self {
             sandbox,
             router,
+            bus_task,
             modules: Mutex::new(HashMap::new()),
             host_inbox: tokio::sync::Mutex::new(host_inbox),
         }
@@ -317,6 +330,12 @@ impl Supervisor {
     }
 }
 
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.bus_task.abort();
+    }
+}
+
 async fn run_module(
     id: String,
     mut guest: crate::sandbox::GuestInstance,
@@ -394,6 +413,56 @@ mod tests {
         let status = &sup.list_modules()[0];
         assert_eq!(status.messages_received, 1);
         assert_eq!(status.messages_sent, 1);
+    }
+
+    #[tokio::test]
+    async fn guest_to_guest_messages_are_forwarded_by_host_bus() {
+        let sup = supervisor();
+        let ping = r#"(module
+          (import "host" "send_message" (func $send (param i32 i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "pongpingx")
+          (global $bump (mut i32) (i32.const 1024))
+          (func (export "alloc") (param $len i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (local.get $p) (local.get $len)))
+            (local.get $p))
+          (func (export "handle_message") (param i32 i32 i32 i32) (result i32)
+            (drop (call $send (i32.const 0) (i32.const 4)
+              (i32.const 4) (i32.const 4) (i32.const 8) (i32.const 1)))
+            (i32.const 0)))"#;
+        let pong = r#"(module
+          (import "host" "send_message" (func $send (param i32 i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "hostecho")
+          (global $bump (mut i32) (i32.const 1024))
+          (func (export "alloc") (param $len i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (local.get $p) (local.get $len)))
+            (local.get $p))
+          (func (export "handle_message") (param $ptr i32) (param $fl i32) (param $kl i32) (param $pl i32) (result i32)
+            (drop (call $send (i32.const 0) (i32.const 4)
+              (i32.const 4) (i32.const 4)
+              (i32.add (local.get $ptr)
+                (i32.add (local.get $fl) (local.get $kl)))
+              (local.get $pl)))
+            (i32.const 0)))"#;
+        sup.spawn_module(ModuleSpec::from_bytes("ping", ping))
+            .await
+            .unwrap();
+        sup.spawn_module(ModuleSpec::from_bytes("pong", pong))
+            .await
+            .unwrap();
+
+        sup.send_to_module("ping", Envelope::new(HOST_ID, "ping", "start", Vec::new()))
+            .await
+            .unwrap();
+        let response = sup.recv_host(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(response.from, "pong");
+        assert_eq!(response.kind, "echo");
+        assert_eq!(response.payload, b"x");
     }
 
     #[tokio::test]

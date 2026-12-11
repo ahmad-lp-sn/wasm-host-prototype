@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -15,7 +16,7 @@ use host::sandbox::{Sandbox, SandboxConfig};
 use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, Mutex};
 
 const PAGE: &str = include_str!("../../../dashboard/index.html");
 const MAX_SAMPLES: usize = 10_000;
@@ -23,9 +24,12 @@ const MAX_RUNS: usize = 100;
 const MAX_TELEMETRY_BYTES: u64 = 8 * 1024 * 1024;
 const MODULE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+static HEALTH_COUNTER: AtomicU64 = AtomicU64::new(1);
 const JSON_FIXED_BYTES: usize = 11;
 const JSON_DATA_ALPHABET: &[u8] =
     b" !#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+const MIN_HEALTH_INTERVAL_SECS: u64 = 1;
+const MAX_HEALTH_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +44,12 @@ struct RunConfig {
     payload_bytes: usize,
     #[serde(default)]
     payload_format: PayloadFormat,
+    #[serde(default = "default_round_trips")]
+    round_trips: u32,
+    #[serde(default = "default_health_check_interval_secs")]
+    health_check_interval_secs: u64,
+    #[serde(default = "default_max_restarts_per_guest")]
+    max_restarts_per_guest: u32,
     exchange_interval_ms: u64,
     sample_interval_ms: u64,
     auto_stop_minutes: u64,
@@ -54,6 +64,9 @@ impl Default for RunConfig {
         Self {
             payload_bytes: 256,
             payload_format: PayloadFormat::Bytes,
+            round_trips: default_round_trips(),
+            health_check_interval_secs: default_health_check_interval_secs(),
+            max_restarts_per_guest: default_max_restarts_per_guest(),
             exchange_interval_ms: 100,
             sample_interval_ms: 1000,
             auto_stop_minutes: 0,
@@ -70,6 +83,19 @@ impl RunConfig {
         ensure!(
             (12..=1024).contains(&self.payload_bytes),
             "payload_bytes must be between 12 and 1024"
+        );
+        ensure!(
+            (1..=1000).contains(&self.round_trips),
+            "round_trips must be between 1 and 1000"
+        );
+        ensure!(
+            (MIN_HEALTH_INTERVAL_SECS..=MAX_HEALTH_INTERVAL_SECS)
+                .contains(&self.health_check_interval_secs),
+            "health_check_interval_secs must be between 1 and 60"
+        );
+        ensure!(
+            self.max_restarts_per_guest <= 100,
+            "max_restarts_per_guest must be between 0 and 100"
         );
         ensure!(
             (10..=5000).contains(&self.exchange_interval_ms),
@@ -103,6 +129,18 @@ impl RunConfig {
     }
 }
 
+fn default_round_trips() -> u32 {
+    3
+}
+
+fn default_health_check_interval_secs() -> u64 {
+    5
+}
+
+fn default_max_restarts_per_guest() -> u32 {
+    3
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct RunRecord {
     id: String,
@@ -117,6 +155,10 @@ struct RunRecord {
 struct ModuleMetric {
     id: String,
     state: String,
+    #[serde(default)]
+    health: String,
+    #[serde(default)]
+    restart_count: u32,
     messages_received: u64,
     messages_sent: u64,
     busy_micros: u64,
@@ -154,8 +196,19 @@ struct AppState {
     wasm_dir: PathBuf,
     data_dir: PathBuf,
     current: Arc<Mutex<Option<RunRecord>>>,
-    stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    control: Arc<Mutex<Option<mpsc::Sender<RunCommand>>>>,
     history: Arc<Mutex<History>>,
+}
+
+enum RunCommand {
+    Stop,
+    Kill(String),
+}
+
+#[derive(Serialize)]
+struct RunActionResponse {
+    status: String,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -210,7 +263,7 @@ async fn main() -> Result<()> {
         wasm_dir,
         data_dir,
         current: Arc::new(Mutex::new(None)),
-        stop: Arc::new(Mutex::new(None)),
+        control: Arc::new(Mutex::new(None)),
         history: Arc::new(Mutex::new(history)),
     };
     if recovered_runs {
@@ -222,6 +275,7 @@ async fn main() -> Result<()> {
         .route("/api/state", get(get_state))
         .route("/api/start", post(start_run))
         .route("/api/stop", post(stop_run))
+        .route("/api/guests/{module_id}/kill", post(kill_guest))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -304,15 +358,15 @@ async fn start_run(
         return Err(internal_api_error(error));
     }
 
-    let (stop_tx, stop_rx) = oneshot::channel();
-    *state.stop.lock().await = Some(stop_tx);
+    let (control_tx, control_rx) = mpsc::channel(16);
+    *state.control.lock().await = Some(control_tx);
     *current = Some(record.clone());
     drop(current);
 
     let response_record = record.clone();
     let worker_state = state.clone();
     tokio::spawn(async move {
-        let outcome = run_workload(worker_state.clone(), record.clone(), stop_rx).await;
+        let outcome = run_workload(worker_state.clone(), record.clone(), control_rx).await;
         let mut finished = record;
         finished.stopped_at_ms = Some(now_ms());
         match outcome {
@@ -325,8 +379,8 @@ async fn start_run(
             }
         }
         {
-            let mut stop = worker_state.stop.lock().await;
-            stop.take();
+            let mut control = worker_state.control.lock().await;
+            control.take();
         }
         let mut current = worker_state.current.lock().await;
         *current = Some(finished.clone());
@@ -355,13 +409,13 @@ async fn stop_run(State(state): State<AppState>) -> Result<Json<RunRecord>, ApiE
         });
     }
 
-    let Some(stop) = state.stop.lock().await.take() else {
+    let Some(control) = state.control.lock().await.as_ref().cloned() else {
         return Err(ApiError {
             status: StatusCode::CONFLICT,
             error: "the active run is not accepting a stop request".into(),
         });
     };
-    stop.send(()).map_err(|_| ApiError {
+    control.send(RunCommand::Stop).await.map_err(|_| ApiError {
         status: StatusCode::CONFLICT,
         error: "the active run has already stopped".into(),
     })?;
@@ -375,16 +429,253 @@ async fn stop_run(State(state): State<AppState>) -> Result<Json<RunRecord>, ApiE
     Ok(Json(run))
 }
 
+async fn kill_guest(
+    State(state): State<AppState>,
+    AxumPath(module_id): AxumPath<String>,
+) -> Result<Json<RunActionResponse>, ApiError> {
+    if !matches!(module_id.as_str(), "ping" | "pong") {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            error: "module_id must be ping or pong".into(),
+        });
+    }
+    if !state
+        .current
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|run| run.status == "running")
+    {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            error: "there is no active run".into(),
+        });
+    }
+    let Some(control) = state.control.lock().await.as_ref().cloned() else {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            error: "the active run is not accepting guest actions".into(),
+        });
+    };
+    control
+        .send(RunCommand::Kill(module_id.clone()))
+        .await
+        .map_err(|_| ApiError {
+            status: StatusCode::CONFLICT,
+            error: "the active run has already stopped".into(),
+        })?;
+    Ok(Json(RunActionResponse {
+        status: "accepted".into(),
+        message: format!("kill requested for {module_id}; recovery policy will be applied"),
+    }))
+}
+
 #[derive(Clone, Copy)]
 enum StopReason {
     Requested,
     Duration,
 }
 
+async fn configure_rounds(supervisor: &Supervisor, rounds: u32, timeout: Duration) -> Result<()> {
+    let payload = rounds.to_le_bytes();
+    supervisor
+        .send_to_module(
+            "ping",
+            Envelope::new(HOST_ID, "ping", "configure_rounds", payload.to_vec()),
+        )
+        .await?;
+    wait_for_guest_message(
+        supervisor,
+        "ping",
+        "rounds_configured",
+        Some(&payload),
+        timeout,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn check_guest_health(
+    state: &AppState,
+    supervisor: &Supervisor,
+    timeout_ms: u64,
+    round_trips: u32,
+    max_restarts: u32,
+    restart_counts: &mut HashMap<String, u32>,
+    health_states: &mut HashMap<String, &'static str>,
+) -> Result<bool> {
+    let mut recovered = false;
+    for module_id in ["ping", "pong"] {
+        let is_running = supervisor
+            .list_modules()
+            .into_iter()
+            .find(|module| module.id == module_id)
+            .is_some_and(|module| module.state == ModuleState::Running);
+        let probe = if is_running {
+            probe_guest(supervisor, module_id, Duration::from_millis(timeout_ms)).await
+        } else {
+            Err(anyhow::anyhow!("module is not running"))
+        };
+        match probe {
+            Ok(()) => {
+                health_states.insert(module_id.to_string(), "healthy");
+            }
+            Err(error) => {
+                eprintln!("[HEALTH] {module_id} is unhealthy: {error:#}");
+                health_states.insert(module_id.to_string(), "unhealthy");
+                restart_guest(
+                    state,
+                    supervisor,
+                    module_id,
+                    timeout_ms,
+                    round_trips,
+                    max_restarts,
+                    restart_counts,
+                    health_states,
+                )
+                .await?;
+                recovered = true;
+            }
+        }
+    }
+    Ok(recovered)
+}
+
+async fn probe_guest(supervisor: &Supervisor, module_id: &str, timeout: Duration) -> Result<()> {
+    let nonce = HEALTH_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    supervisor
+        .send_to_module(
+            module_id,
+            Envelope::new(HOST_ID, module_id, "health_check", nonce.to_vec()),
+        )
+        .await
+        .with_context(|| format!("could not send health check to {module_id}"))?;
+    wait_for_guest_message(supervisor, module_id, "health_ok", Some(&nonce), timeout).await?;
+    Ok(())
+}
+
+async fn wait_for_guest_message(
+    supervisor: &Supervisor,
+    module_id: &str,
+    kind: &str,
+    expected_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Envelope> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "timed out waiting for {kind} from {module_id}"
+        );
+        if let Some(message) = supervisor
+            .recv_host(remaining.min(Duration::from_millis(100)))
+            .await
+        {
+            if message.from == module_id && message.kind == kind {
+                if let Some(payload) = expected_payload {
+                    ensure!(
+                        message.payload == payload,
+                        "{kind} from {module_id} carried an unexpected payload"
+                    );
+                }
+                return Ok(message);
+            }
+            eprintln!(
+                "[HEALTH] ignoring unexpected host message {} from {} while waiting for {kind} from {module_id}",
+                message.kind, message.from
+            );
+        }
+
+        let is_running = supervisor
+            .list_modules()
+            .into_iter()
+            .find(|module| module.id == module_id)
+            .is_some_and(|module| module.state == ModuleState::Running);
+        ensure!(is_running, "module {module_id} stopped responding");
+    }
+}
+
+async fn restart_guest(
+    state: &AppState,
+    supervisor: &Supervisor,
+    module_id: &str,
+    timeout_ms: u64,
+    round_trips: u32,
+    max_restarts: u32,
+    restart_counts: &mut HashMap<String, u32>,
+    health_states: &mut HashMap<String, &'static str>,
+) -> Result<()> {
+    loop {
+        let module_state = supervisor
+            .list_modules()
+            .into_iter()
+            .find(|module| module.id == module_id)
+            .map(|module| module.state);
+        if module_state == Some(ModuleState::Running) {
+            supervisor
+                .kill_module(module_id)
+                .await
+                .with_context(|| format!("could not stop unhealthy guest {module_id}"))?;
+        }
+
+        let attempts = restart_counts.entry(module_id.to_string()).or_default();
+        ensure!(
+            *attempts < max_restarts,
+            "guest {module_id} exhausted its restart budget ({max_restarts})"
+        );
+        *attempts += 1;
+        let attempt = *attempts;
+        health_states.insert(module_id.to_string(), "recovering");
+
+        let backoff_ms = 100u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        let path = state.wasm_dir.join(format!("guest_{module_id}.wasm"));
+        match supervisor
+            .spawn_module(ModuleSpec::from_path(module_id, path))
+            .await
+        {
+            Ok(_) => {
+                let ready = async {
+                    if module_id == "ping" {
+                        configure_rounds(
+                            supervisor,
+                            round_trips,
+                            Duration::from_millis(timeout_ms),
+                        )
+                        .await?;
+                    }
+                    probe_guest(supervisor, module_id, Duration::from_millis(timeout_ms)).await
+                }
+                .await;
+                match ready {
+                    Ok(()) => {
+                        health_states.insert(module_id.to_string(), "healthy");
+                        eprintln!(
+                            "[HEALTH] restarted {module_id} successfully (attempt {attempt})"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[HEALTH] restarted {module_id} did not become healthy (attempt {attempt}): {error:#}"
+                        );
+                        health_states.insert(module_id.to_string(), "unhealthy");
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("[HEALTH] failed to spawn {module_id} (attempt {attempt}): {error:#}");
+                health_states.insert(module_id.to_string(), "unhealthy");
+            }
+        }
+    }
+}
+
 async fn run_workload(
     state: AppState,
     run: RunRecord,
-    mut stop_rx: oneshot::Receiver<()>,
+    mut commands: mpsc::Receiver<RunCommand>,
 ) -> Result<StopReason> {
     let config = &run.config;
     let sandbox_config = SandboxConfig {
@@ -402,53 +693,171 @@ async fn run_workload(
             .spawn_module(ModuleSpec::from_path(name, path))
             .await?;
     }
+    configure_rounds(
+        &supervisor,
+        config.round_trips,
+        Duration::from_millis(config.call_timeout_ms),
+    )
+    .await?;
 
     let payload = match config.payload_format {
         PayloadFormat::Bytes => WorkloadPayload::Bytes(vec![b'a'; config.payload_bytes]),
         PayloadFormat::Json => WorkloadPayload::Json(json_payload(config.payload_bytes)?),
     };
+    let mut restart_counts = HashMap::from([("ping".to_string(), 0), ("pong".to_string(), 0)]);
+    let mut health_states = HashMap::from([
+        ("ping".to_string(), "healthy"),
+        ("pong".to_string(), "healthy"),
+    ]);
+    check_guest_health(
+        &state,
+        &supervisor,
+        config.call_timeout_ms,
+        config.round_trips,
+        config.max_restarts_per_guest,
+        &mut restart_counts,
+        &mut health_states,
+    )
+    .await?;
+    let (rss_kb, cpu_ms, threads) = process_stats();
+    record_sample(
+        &state.data_dir,
+        &state.history,
+        MetricSample {
+            run_id: run.id.clone(),
+            timestamp_ms: now_ms(),
+            latest_latency_us: None,
+            exchanges_total: 0,
+            exchanges_per_second: 0.0,
+            rss_kb,
+            cpu_ms,
+            cpu_percent: 0.0,
+            threads,
+            modules: module_metrics(&supervisor, &health_states, &restart_counts),
+        },
+    )
+    .await?;
     let mut exchange_timer =
         tokio::time::interval(Duration::from_millis(config.exchange_interval_ms));
     exchange_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sample_timer = tokio::time::interval(Duration::from_millis(config.sample_interval_ms));
     sample_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut health_timer =
+        tokio::time::interval(Duration::from_secs(config.health_check_interval_secs));
+    health_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    health_timer.tick().await;
+    sample_timer.tick().await;
     let started = Instant::now();
     let auto_stop = (config.auto_stop_minutes > 0)
         .then(|| started + Duration::from_secs(config.auto_stop_minutes * 60));
     let mut exchanges_total = 0u64;
     let mut previous_exchanges = 0u64;
     let mut previous_sample = Instant::now();
-    let mut previous_cpu_ms = process_stats().1;
+    let mut previous_cpu_ms = cpu_ms;
     let mut latest_latency_us = None;
-    let stop_reason = loop {
+    let stop_reason = 'run: loop {
         tokio::select! {
-            _ = &mut stop_rx => break StopReason::Requested,
+            command = commands.recv() => {
+                match command {
+                    Some(RunCommand::Stop) => break 'run Ok(StopReason::Requested),
+                    Some(RunCommand::Kill(module_id)) => {
+                        health_states.insert(module_id.clone(), "recovering");
+                        restart_guest(
+                            &state,
+                            &supervisor,
+                            &module_id,
+                            config.call_timeout_ms,
+                            config.round_trips,
+                            config.max_restarts_per_guest,
+                            &mut restart_counts,
+                            &mut health_states,
+                        ).await?;
+                    }
+                    None => break 'run Err(anyhow::anyhow!("run control channel closed")),
+                }
+            }
             _ = async {
                 if let Some(deadline) = auto_stop {
                     tokio::time::sleep_until(deadline.into()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => break StopReason::Duration,
+            } => break 'run Ok(StopReason::Duration),
             _ = exchange_timer.tick() => {
-                let result = tokio::select! {
-                    _ = &mut stop_rx => break StopReason::Requested,
-                    result = exchange(&supervisor, &payload, Duration::from_millis(config.call_timeout_ms)) => result,
+                let exchange_future = exchange(
+                    &supervisor,
+                    &payload,
+                    config.round_trips,
+                    Duration::from_millis(config.call_timeout_ms),
+                );
+                tokio::pin!(exchange_future);
+                let mut pending_kill = None;
+                let mut stop_after_exchange = false;
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        command = commands.recv(), if !stop_after_exchange && pending_kill.is_none() => {
+                            match command {
+                                Some(RunCommand::Stop) => stop_after_exchange = true,
+                                Some(RunCommand::Kill(module_id)) => pending_kill = Some(module_id),
+                                None => break Err(anyhow::anyhow!("run control channel closed")),
+                            }
+                        }
+                        result = &mut exchange_future => break result,
+                    }
                 };
-                latest_latency_us = Some(result?);
-                exchanges_total += 1;
+                if stop_after_exchange {
+                    break 'run Ok(StopReason::Requested);
+                }
+                if let Some(module_id) = pending_kill {
+                    health_states.insert(module_id.clone(), "recovering");
+                    restart_guest(
+                        &state,
+                        &supervisor,
+                        &module_id,
+                        config.call_timeout_ms,
+                        config.round_trips,
+                        config.max_restarts_per_guest,
+                        &mut restart_counts,
+                        &mut health_states,
+                    ).await?;
+                }
+                match result {
+                    Ok(latency) => {
+                        latest_latency_us = Some(latency);
+                        exchanges_total += 1;
+                    }
+                    Err(error) => {
+                        eprintln!("[DASHBOARD] exchange failed; probing guests: {error:#}");
+                        let recovered = check_guest_health(
+                            &state,
+                            &supervisor,
+                            config.call_timeout_ms,
+                            config.round_trips,
+                            config.max_restarts_per_guest,
+                            &mut restart_counts,
+                            &mut health_states,
+                        ).await?;
+                        if !recovered {
+                            break 'run Err(error);
+                        }
+                    }
+                }
+            }
+            _ = health_timer.tick() => {
+                check_guest_health(
+                    &state,
+                    &supervisor,
+                    config.call_timeout_ms,
+                    config.round_trips,
+                    config.max_restarts_per_guest,
+                    &mut restart_counts,
+                    &mut health_states,
+                ).await?;
             }
             _ = sample_timer.tick() => {
                 let (rss_kb, cpu_ms, threads) = process_stats();
-                let modules = supervisor.list_modules().into_iter().map(|module| ModuleMetric {
-                    id: module.id,
-                    state: format!("{:?}", module.state),
-                    messages_received: module.messages_received,
-                    messages_sent: module.messages_sent,
-                    busy_micros: module.busy_micros,
-                    memory_bytes: module.memory_bytes,
-                    peak_memory_bytes: module.peak_memory_bytes,
-                }).collect();
+                let modules = module_metrics(&supervisor, &health_states, &restart_counts);
                 let elapsed = previous_sample.elapsed().as_secs_f64().max(0.001);
                 let cpu_percent = cpu_ms.saturating_sub(previous_cpu_ms) as f64
                     / (elapsed * 10.0);
@@ -489,12 +898,58 @@ async fn run_workload(
             }
         }
     }
+    let (rss_kb, cpu_ms, threads) = process_stats();
+    let elapsed = previous_sample.elapsed().as_secs_f64().max(0.001);
+    record_sample(
+        &state.data_dir,
+        &state.history,
+        MetricSample {
+            run_id: run.id.clone(),
+            timestamp_ms: now_ms(),
+            latest_latency_us,
+            exchanges_total,
+            exchanges_per_second: (exchanges_total - previous_exchanges) as f64 / elapsed,
+            rss_kb,
+            cpu_ms,
+            cpu_percent: cpu_ms.saturating_sub(previous_cpu_ms) as f64 / (elapsed * 10.0),
+            threads,
+            modules: module_metrics(&supervisor, &health_states, &restart_counts),
+        },
+    )
+    .await?;
+    let stop_reason = stop_reason?;
     Ok(stop_reason)
 }
 
 enum WorkloadPayload {
     Bytes(Vec<u8>),
     Json(JsonPayload),
+}
+
+fn module_metrics(
+    supervisor: &Supervisor,
+    health_states: &HashMap<String, &'static str>,
+    restart_counts: &HashMap<String, u32>,
+) -> Vec<ModuleMetric> {
+    supervisor
+        .list_modules()
+        .into_iter()
+        .map(|module| ModuleMetric {
+            id: module.id.clone(),
+            state: format!("{:?}", module.state),
+            health: health_states
+                .get(module.id.as_str())
+                .copied()
+                .unwrap_or("unknown")
+                .to_string(),
+            restart_count: restart_counts.get(module.id.as_str()).copied().unwrap_or(0),
+            messages_received: module.messages_received,
+            messages_sent: module.messages_sent,
+            busy_micros: module.busy_micros,
+            memory_bytes: module.memory_bytes,
+            peak_memory_bytes: module.peak_memory_bytes,
+        })
+        .collect()
 }
 
 fn json_payload(size: usize) -> Result<JsonPayload> {
@@ -525,9 +980,11 @@ fn json_payload(size: usize) -> Result<JsonPayload> {
 async fn exchange(
     supervisor: &Supervisor,
     payload: &WorkloadPayload,
+    rounds: u32,
     timeout: Duration,
 ) -> Result<u128> {
     let started = Instant::now();
+    let exchange_timeout = timeout.saturating_mul(rounds.saturating_mul(2).saturating_add(2));
     match payload {
         WorkloadPayload::Bytes(bytes) => {
             supervisor
@@ -536,18 +993,14 @@ async fn exchange(
                     Envelope::new(HOST_ID, "ping", "start", bytes.clone()),
                 )
                 .await?;
-            let done = supervisor
-                .recv_host(timeout.saturating_mul(8))
+            let done = wait_for_guest_message(supervisor, "ping", "done", None, exchange_timeout)
                 .await
-                .context("timed out waiting for ping-pong response")?;
+                .context("waiting for ping-pong response")?;
             let mut transformed = bytes.to_ascii_uppercase();
             transformed.extend_from_slice(b"!!!");
-            let mut expected = b"count=3;".to_vec();
+            let mut expected = format!("count={rounds};").into_bytes();
             expected.extend_from_slice(&transformed);
-            ensure!(
-                done.from == "ping" && done.kind == "done" && done.payload == expected,
-                "invalid ping-pong response"
-            );
+            ensure!(done.payload == expected, "invalid ping-pong response");
         }
         WorkloadPayload::Json(object) => {
             let payload = serde_json::to_vec(object).context("could not serialize JSON payload")?;
@@ -557,16 +1010,10 @@ async fn exchange(
                     Envelope::new(HOST_ID, "ping", "json_start", payload),
                 )
                 .await?;
-            let done = supervisor
-                .recv_host(timeout.saturating_mul(8))
-                .await
-                .context("timed out waiting for JSON ping-pong response")?;
-            ensure!(
-                done.from == "ping" && done.kind == "json_done",
-                "unexpected JSON response from {} with kind {}",
-                done.from,
-                done.kind
-            );
+            let done =
+                wait_for_guest_message(supervisor, "ping", "json_done", None, exchange_timeout)
+                    .await
+                    .context("waiting for JSON ping-pong response")?;
             let returned: JsonPayload =
                 serde_json::from_slice(&done.payload).context("module returned invalid JSON")?;
             ensure!(
@@ -731,6 +1178,34 @@ fn process_stats() -> (u64, u64, u64) {
 mod tests {
     use super::*;
 
+    const CONTROL_GUEST_WAT: &str = r#"(module
+      (import "host" "send_message" (func $send (param i32 i32 i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "hostrounds_configured")
+      (data (i32.const 32) "health_ok")
+      (global $bump (mut i32) (i32.const 1024))
+      (func (export "alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get $len)))
+        (local.get $p))
+      (func (export "handle_message")
+        (param $ptr i32) (param $fl i32) (param $kl i32) (param $pl i32) (result i32)
+        (if (i32.eq (local.get $kl) (i32.const 12))
+          (then
+            (drop (call $send (i32.const 0) (i32.const 4)
+              (i32.const 32) (i32.const 9)
+              (i32.add (local.get $ptr)
+                (i32.add (local.get $fl) (local.get $kl)))
+              (local.get $pl))))
+          (else
+            (drop (call $send (i32.const 0) (i32.const 4)
+              (i32.const 4) (i32.const 17)
+              (i32.add (local.get $ptr)
+                (i32.add (local.get $fl) (local.get $kl)))
+              (local.get $pl)))))
+        (i32.const 0)))"#;
+
     #[test]
     fn default_run_config_is_valid() {
         RunConfig::default().validate().unwrap();
@@ -746,6 +1221,17 @@ mod tests {
         assert!(config.validate().is_err());
         config.payload_bytes = 256;
         config.sample_interval_ms = 249;
+        assert!(config.validate().is_err());
+        config.sample_interval_ms = 1000;
+        config.round_trips = 0;
+        assert!(config.validate().is_err());
+        config.round_trips = 1001;
+        assert!(config.validate().is_err());
+        config.round_trips = 3;
+        config.health_check_interval_secs = 0;
+        assert!(config.validate().is_err());
+        config.health_check_interval_secs = 5;
+        config.max_restarts_per_guest = 101;
         assert!(config.validate().is_err());
     }
 
@@ -769,5 +1255,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.payload_format, PayloadFormat::Bytes);
+        assert_eq!(config.round_trips, 3);
+        assert_eq!(config.health_check_interval_secs, 5);
+        assert_eq!(config.max_restarts_per_guest, 3);
+    }
+
+    #[test]
+    fn run_config_accepts_json_payload_format() {
+        let config: RunConfig = serde_json::from_str(
+            r#"{"payload_bytes":256,"payload_format":"json","exchange_interval_ms":100,"sample_interval_ms":1000,"auto_stop_minutes":0,"memory_mib":64,"max_table_elements":10000,"epoch_interval_ms":10,"call_timeout_ms":5000}"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.payload_format, PayloadFormat::Json);
+    }
+
+    #[tokio::test]
+    async fn guest_accepts_round_configuration_and_heartbeat() {
+        let sandbox = Sandbox::new(SandboxConfig::default()).unwrap();
+        let supervisor = Supervisor::new(sandbox);
+        supervisor
+            .spawn_module(ModuleSpec::from_bytes("ping", CONTROL_GUEST_WAT))
+            .await
+            .unwrap();
+
+        configure_rounds(&supervisor, 1000, Duration::from_secs(2))
+            .await
+            .unwrap();
+        probe_guest(&supervisor, "ping", Duration::from_secs(2))
+            .await
+            .unwrap();
     }
 }

@@ -40,6 +40,19 @@ pub extern "C" fn handle_message(
     let payload = &buf[from_len + kind_len..];
 
     match kind {
+        b"health_check" => {
+            // SAFETY: all pointers/lengths describe live slices in linear memory.
+            unsafe {
+                send_message(
+                    b"host".as_ptr(),
+                    4,
+                    b"health_ok".as_ptr(),
+                    9,
+                    payload.as_ptr(),
+                    payload.len(),
+                )
+            }
+        }
         b"ping" => {
             let mut reply = payload.to_ascii_uppercase();
             reply.push(b'!');

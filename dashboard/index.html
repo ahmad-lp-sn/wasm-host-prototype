@@ -69,6 +69,12 @@
     .flow .host { fill: #183a42; stroke: #45b99b; }
     .flow .arrow { fill: none; stroke: #79b5ff; stroke-width: 2; marker-end: url(#arrow); }
     .flow .label { fill: #a9c8ef; font-size: 10px; }
+    .flow .state { fill: var(--green); font-size: 10px; font-weight: 700; }
+    .flow .kill-action { cursor: pointer; }
+    .flow .kill-action rect { fill: #6b3041; stroke: #ff7185; stroke-width: 1; }
+    .flow .kill-action text { fill: #ffe6eb; font-size: 10px; font-weight: 700; }
+    .flow .kill-action:focus rect { stroke: #fff; stroke-width: 2; }
+    .flow .kill-action[aria-disabled="true"] { opacity: .4; cursor: not-allowed; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; text-align: left; font-size: .82rem; }
     th, td { padding: 9px 8px; border-bottom: 1px solid var(--border); }
@@ -110,15 +116,18 @@
               <option value="json">JSON object</option>
             </select>
           </label>
+          <label>Round trips<input name="round_trips" type="number" min="1" max="1000" value="3" required></label>
           <label>Exchange interval (ms)<input name="exchange_interval_ms" type="number" min="10" max="5000" value="100" required></label>
           <label>Sample interval (ms)<input name="sample_interval_ms" type="number" min="250" max="10000" value="1000" required></label>
           <label>Auto-stop (minutes)<input name="auto_stop_minutes" type="number" min="0" max="1440" value="0" required></label>
           <label>Guest memory cap (MiB)<input name="memory_mib" type="number" min="1" max="1024" value="64" required></label>
           <label>Table element cap<input name="max_table_elements" type="number" min="1" max="100000" value="10000" required></label>
+          <label>Health check (seconds)<input name="health_check_interval_secs" type="number" min="1" max="60" value="5" required></label>
+          <label>Restart attempts per guest<input name="max_restarts_per_guest" type="number" min="0" max="100" value="3" required></label>
           <label>Epoch interval (ms)<input name="epoch_interval_ms" type="number" min="1" max="1000" value="10" required></label>
           <label>Guest call timeout (ms)<input name="call_timeout_ms" type="number" min="10" max="60000" value="5000" required></label>
         </div>
-        <p class="hint">Set auto-stop to 0 to keep running until you press Stop. JSON mode sends an exact-size {"data":"..."} object that both guests parse and reserialize. All values are checked by the host.</p>
+        <p class="hint">Set auto-stop to 0 to keep running until Stop. JSON mode sends an exact-size object that both guests parse and reserialize. Guest messages pass through the host bus; failed or killed guests are restarted up to the retry limit. With 0 retries, a guest failure ends the run.</p>
         <div class="actions">
           <button id="start" type="submit">Start experiment</button>
           <button id="stop" class="stop" type="button" disabled>Stop</button>
@@ -147,26 +156,34 @@
 
     <section class="panel wide">
       <h2>Communication flow</h2>
-      <svg class="flow" viewBox="0 0 900 220" role="img" aria-label="Host sends a start message to ping, ping and pong exchange three rounds, then ping returns the result to the host">
+      <svg class="flow" id="communicationFlow" viewBox="0 0 900 250" role="img" aria-label="Guest messages are sent to the host event bus and forwarded between ping and pong; guest states and kill actions are shown">
         <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#79b5ff"></path></marker></defs>
-        <rect class="node host" x="30" y="83" width="145" height="62" rx="12"></rect>
-        <text x="102" y="108" text-anchor="middle">Host</text><text class="sub" x="102" y="128" text-anchor="middle">Dashboard / Router</text>
-        <rect class="node" x="285" y="83" width="145" height="62" rx="12"></rect>
-        <text x="357" y="108" text-anchor="middle">ping.wasm</text><text class="sub" x="357" y="128" text-anchor="middle">Guest A - own Store</text>
-        <rect class="node" x="540" y="83" width="145" height="62" rx="12"></rect>
-        <text x="612" y="108" text-anchor="middle">pong.wasm</text><text class="sub" x="612" y="128" text-anchor="middle">Guest B - own Store</text>
-        <path class="arrow" d="M175 98 C215 55, 245 55, 285 98"></path><text class="label" x="230" y="55" text-anchor="middle">start</text>
-        <path class="arrow" d="M430 98 C470 55, 500 55, 540 98"></path><text class="label" x="485" y="55" text-anchor="middle">ping (x3)</text>
-        <path class="arrow" d="M540 132 C500 176, 470 176, 430 132"></path><text class="label" x="485" y="193" text-anchor="middle">pong (x3)</text>
-        <path class="arrow" d="M285 132 C245 176, 215 176, 175 132"></path><text class="label" x="230" y="193" text-anchor="middle">done</text>
-        <text class="sub" x="785" y="105" text-anchor="middle">Every routed envelope</text><text class="sub" x="785" y="123" text-anchor="middle">passes through the host</text>
-        <path class="arrow" d="M685 113 L735 113"></path>
+        <rect class="node" x="75" y="75" width="165" height="125" rx="12"></rect>
+        <text x="157" y="98" text-anchor="middle">ping.wasm</text><text class="sub" x="157" y="116" text-anchor="middle">Guest A - isolated Store</text>
+        <text class="state" id="pingState" x="157" y="136" text-anchor="middle">Idle</text>
+        <g class="kill-action" data-kill="ping" role="button" tabindex="-1" aria-label="Kill ping guest" aria-disabled="true">
+          <rect x="127" y="150" width="60" height="25" rx="6"></rect><text x="157" y="167" text-anchor="middle">Kill</text>
+        </g>
+        <rect class="node host" x="375" y="80" width="150" height="100" rx="12"></rect>
+        <text x="450" y="106" text-anchor="middle">Host event bus</text><text class="sub" x="450" y="126" text-anchor="middle">Route + health checks</text>
+        <text class="sub" id="busState" x="450" y="148" text-anchor="middle">Waiting for run</text>
+        <rect class="node" x="660" y="75" width="165" height="125" rx="12"></rect>
+        <text x="742" y="98" text-anchor="middle">pong.wasm</text><text class="sub" x="742" y="116" text-anchor="middle">Guest B - isolated Store</text>
+        <text class="state" id="pongState" x="742" y="136" text-anchor="middle">Idle</text>
+        <g class="kill-action" data-kill="pong" role="button" tabindex="-1" aria-label="Kill pong guest" aria-disabled="true">
+          <rect x="712" y="150" width="60" height="25" rx="6"></rect><text x="742" y="167" text-anchor="middle">Kill</text>
+        </g>
+        <path class="arrow" d="M375 98 C320 50, 290 50, 240 98"></path><text class="label" x="307" y="51" text-anchor="middle">start / health probe</text>
+        <path class="arrow" d="M240 135 C285 170, 325 170, 375 135"></path><text class="label" x="307" y="190" text-anchor="middle">guest event / reply</text>
+        <path class="arrow" d="M525 98 C575 50, 610 50, 660 98"></path><text class="label" x="592" y="51" text-anchor="middle">host forwards event</text>
+        <path class="arrow" d="M660 135 C610 170, 575 170, 525 135"></path><text class="label" x="592" y="190" text-anchor="middle">guest event to bus</text>
+        <text class="sub" x="450" y="222" text-anchor="middle">Kill triggers recovery using the configured per-guest restart budget</text>
       </svg>
     </section>
 
     <section class="panel wide">
       <h2>Guest module status</h2>
-      <div class="table-wrap" id="modules"><p class="empty">Start an experiment to see module counters and memory.</p></div>
+      <div class="table-wrap" id="modules"><p class="empty">Start an experiment to see module states, health, restart counts, and counters.</p></div>
     </section>
     <section class="panel wide">
       <h2>Recent runs</h2>
@@ -198,6 +215,15 @@
     cell.textContent = value;
     row.append(cell);
     return cell;
+  };
+  const readApiResponse = async response => {
+    const body = await response.text();
+    try {
+      return body ? JSON.parse(body) : {};
+    } catch {
+      if (!response.ok) throw new Error(body || `Request failed (${response.status})`);
+      throw new Error("Dashboard returned an invalid response.");
+    }
   };
   const makeTable = (headers, rows) => {
     const table = document.createElement("table");
@@ -266,12 +292,30 @@
       return;
     }
     target.replaceChildren(makeTable(
-      ["Module", "State", "Received", "Sent", "Busy (ms)", "Current memory (MiB)", "Peak memory (MiB)"],
+      ["Module", "State", "Health", "Restarts", "Received", "Sent", "Busy (ms)", "Current memory (MiB)", "Peak memory (MiB)"],
       latest.modules.map(module => [
-        module.id, module.state, module.messages_received, module.messages_sent,
+        module.id, module.state, module.health || "-", module.restart_count ?? 0,
+        module.messages_received, module.messages_sent,
         fmt(module.busy_micros / 1000), fmt(module.memory_bytes / 1048576), fmt(module.peak_memory_bytes / 1048576)
       ])
     ));
+  }
+
+  function renderDiagram(samples, active, config) {
+    const modules = samples.at(-1)?.modules || [];
+    for (const id of ["ping", "pong"]) {
+      const module = modules.find(item => item.id === id);
+      const state = document.getElementById(`${id}State`);
+      const action = document.querySelector(`[data-kill="${id}"]`);
+      state.textContent = module ? `${module.health || "unknown"} / ${module.state}` : (active ? "Starting..." : "Idle");
+      state.style.fill = module?.health === "healthy" ? "var(--green)" : "var(--yellow)";
+      const disabled = !active || !module || module.state !== "Running";
+      action.setAttribute("aria-disabled", String(disabled));
+      action.setAttribute("tabindex", disabled ? "-1" : "0");
+    }
+    document.getElementById("busState").textContent = active
+      ? `Forwarding | health every ${config.health_check_interval_secs}s`
+      : "Waiting for run";
   }
 
   function renderRuns(runs) {
@@ -313,7 +357,7 @@
       setMetric("rss", latest ? fmt(latest.rss_kb / 1024) : "-", "MiB");
       setMetric("total", latest ? latest.exchanges_total.toLocaleString() : "0", "");
       document.querySelector("#runMeta").textContent = displayRun
-        ? `Run ${displayRun.id} | started ${time(displayRun.started_at_ms)} | ${displayRun.config.payload_format === "json" ? "JSON" : "plain-byte"} payload ${displayRun.config.payload_bytes} B | sampling every ${displayRun.config.sample_interval_ms} ms`
+        ? `Run ${displayRun.id} | started ${time(displayRun.started_at_ms)} | ${displayRun.config.payload_format === "json" ? "JSON" : "plain-byte"} payload ${displayRun.config.payload_bytes} B | ${displayRun.config.round_trips} round trips | health every ${displayRun.config.health_check_interval_secs}s | restarts ${displayRun.config.max_restarts_per_guest}/guest`
         : "No active run";
       if (current?.error) message.textContent = current.error;
 
@@ -323,6 +367,7 @@
       drawChart("guestChart", samples, sample => sample.modules.reduce((sum, module) => sum + module.memory_bytes, 0) / 1048576, "#d18bff", "MiB");
       drawChart("cpuChart", samples, sample => sample.cpu_percent, "#ff8c70", "%");
       renderModules(samples);
+      renderDiagram(samples, !!active, displayRun?.config || { health_check_interval_secs: "-" });
       renderRuns(state.recent_runs);
     } catch (error) {
       message.textContent = error.message;
@@ -335,14 +380,16 @@
     event.preventDefault();
     message.textContent = "";
     const config = Object.fromEntries(new FormData(form).entries());
-    for (const key of Object.keys(config)) config[key] = Number(config[key]);
+    for (const input of form.querySelectorAll('input[type="number"]')) {
+      config[input.name] = input.valueAsNumber;
+    }
     try {
       const response = await fetch("/api/start", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(config)
       });
-      const result = await response.json();
+      const result = await readApiResponse(response);
       if (!response.ok) throw new Error(result.error || `Start failed (${response.status})`);
       message.textContent = "Experiment started.";
       await refresh();
@@ -355,12 +402,35 @@
     message.textContent = "";
     try {
       const response = await fetch("/api/stop", { method: "POST" });
-      const result = await response.json();
+      const result = await readApiResponse(response);
       if (!response.ok) throw new Error(result.error || `Stop failed (${response.status})`);
       message.textContent = "Stopping experiment...";
       await refresh();
     } catch (error) {
       message.textContent = error.message;
+    }
+  });
+
+  const communicationFlow = document.querySelector("#communicationFlow");
+  communicationFlow.addEventListener("click", async event => {
+    const action = event.target.closest("[data-kill]");
+    if (!action || action.getAttribute("aria-disabled") === "true") return;
+    const moduleId = action.dataset.kill;
+    action.setAttribute("aria-disabled", "true");
+    try {
+      const response = await fetch(`/api/guests/${encodeURIComponent(moduleId)}/kill`, { method: "POST" });
+      const result = await readApiResponse(response);
+      if (!response.ok) throw new Error(result.error || `Kill request failed (${response.status})`);
+      message.textContent = result.message;
+      await refresh();
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  });
+  communicationFlow.addEventListener("keydown", event => {
+    if ((event.key === "Enter" || event.key === " ") && event.target.closest("[data-kill]")) {
+      event.preventDefault();
+      event.target.closest("[data-kill]").click();
     }
   });
 

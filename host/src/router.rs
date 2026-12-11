@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 
 /// Identifier used for the host's own endpoint.
 pub const HOST_ID: &str = "host";
+pub(crate) const HOST_BUS_ID: &str = "__host_bus";
 
 /// Maximum number of routed envelopes retained in the trace.
 const TRACE_LIMIT: usize = 4096;
@@ -122,6 +123,34 @@ impl Router {
         }
     }
 
+    /// Sends a guest-originated message to the host bus for forwarding.
+    pub fn route_guest(&self, envelope: Envelope) -> Result<(), RouterError> {
+        if envelope.to == HOST_ID {
+            return self.route(envelope);
+        }
+
+        let endpoints = self.endpoints.read().unwrap();
+        if !endpoints.contains_key(&envelope.to) {
+            return Err(RouterError::UnknownRecipient(envelope.to));
+        }
+        let sender = endpoints
+            .get(HOST_BUS_ID)
+            .cloned()
+            .ok_or_else(|| RouterError::UnknownRecipient(HOST_BUS_ID.to_string()))?;
+        drop(endpoints);
+        let target = envelope.to.clone();
+        match sender.try_send(envelope) {
+            Ok(()) => {
+                log!("[BUS] guest event accepted for host forwarding to {target}");
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => Err(RouterError::ChannelFull(HOST_BUS_ID.to_string())),
+            Err(TrySendError::Closed(_)) => {
+                Err(RouterError::ChannelClosed(HOST_BUS_ID.to_string()))
+            }
+        }
+    }
+
     /// Every envelope successfully routed so far (bounded).
     pub fn trace(&self) -> Vec<Envelope> {
         self.trace.lock().unwrap().clone()
@@ -151,6 +180,22 @@ mod tests {
         let got_a = a.recv().await.unwrap();
         assert_eq!((got_a.from.as_str(), got_a.kind.as_str()), ("b", "reply"));
         assert_eq!(router.trace().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn guest_messages_are_forwarded_through_the_host_bus() {
+        let router = Router::new();
+        let mut bus = router.register(HOST_BUS_ID, 4).unwrap();
+        let mut destination = router.register("pong", 4).unwrap();
+        let message = Envelope::new("ping", "pong", "ping", b"event".to_vec());
+
+        router.route_guest(message.clone()).unwrap();
+        let queued = bus.recv().await.unwrap();
+        assert_eq!(queued, message);
+        assert!(destination.try_recv().is_err());
+
+        router.route(queued).unwrap();
+        assert_eq!(destination.recv().await.unwrap(), message);
     }
 
     #[test]

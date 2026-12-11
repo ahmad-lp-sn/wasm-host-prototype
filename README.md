@@ -55,11 +55,14 @@ running directly on a non-Linux host.
 |---|---:|---|
 | Payload size | 12-1024 bytes | Bytes sent in each ping/pong exchange |
 | Payload format | Plain bytes or JSON | JSON mode sends an exact-size `{"data":"..."}` object through both guests |
+| Round trips | 1-1000 (default 3) | Ping/pong message pairs completed per exchange |
 | Exchange interval | 10-5000 ms | Delay between workload exchanges |
 | Sample interval | 250-10,000 ms | Frequency of resource/throughput samples |
 | Auto-stop | 0-1440 minutes | `0` runs until Stop is pressed |
 | Guest memory cap | 1-1024 MiB | Wasmtime linear-memory limit per guest |
 | Table element cap | 1-100,000 | Maximum elements per Wasm table |
+| Health check interval | 1-60 seconds (default 5) | Host heartbeat frequency for each guest |
+| Restart attempts per guest | 0-100 (default 3) | Automatic recovery budget; `0` disables restarts |
 | Epoch interval | 1-1000 ms | Preemption tick interval |
 | Guest call timeout | 10-60,000 ms | Maximum execution budget for a guest call |
 
@@ -76,37 +79,53 @@ This measures JSON parsing/serialization together with routing, not compression.
 
 ```mermaid
 flowchart LR
-    Browser["Browser dashboard<br/>controls + charts"] -->|"localhost HTTP"| API["Dashboard API"]
+    Browser["Browser dashboard<br/>controls + charts + kill actions"] -->|"localhost HTTP"| API["Dashboard API"]
     API --> Supervisor["Tokio supervisor"]
-    Supervisor --> Router["Bounded message router"]
-    Router --> Ping["ping.wasm<br/>own Wasmtime Store"]
-    Router --> Pong["pong.wasm<br/>own Wasmtime Store"]
+    Supervisor --> Bus["Bounded host event bus"]
+    Bus -->|"forwards guest events"| Ping["ping.wasm<br/>own Wasmtime Store"]
+    Bus -->|"forwards guest events"| Pong["pong.wasm<br/>own Wasmtime Store"]
+    API --> Health["Heartbeat checks + bounded recovery"]
+    Health --> Supervisor
     Supervisor --> Sandbox["Wasmtime sandbox<br/>memory/table limits + epoch deadlines"]
     API --> History[("Mounted volume<br/>run history + telemetry")]
 ```
 
-An exchange starts in the host, runs three guest-to-guest ping/pong rounds, and returns a `done`
-message to the host. Each guest has its own Wasmtime `Store`; messages pass through host-managed
-bounded inboxes.
+Each exchange starts at the host, runs the configured number of ping/pong rounds, and returns a
+`done` message to the host. Every guest-to-guest message is first sent to the host bus and then
+forwarded to its destination; guests do not route directly to each other. Each guest has its own
+Wasmtime `Store` and host-managed bounded inbox.
 
 ```mermaid
 sequenceDiagram
     participant UI as Dashboard
-    participant H as Host / Router
+    participant H as Host Event Bus
     participant A as ping.wasm
     participant B as pong.wasm
     UI->>H: Start(config)
-    H->>A: start(payload)
-    loop 3 rounds
-        A->>B: ping(payload)
-        B->>A: pong(transformed payload)
+    H->>A: Configure round count + start(payload)
+    loop configured round trips
+        A->>H: ping event addressed to pong
+        H->>B: Forward ping
+        B->>H: pong event addressed to ping
+        H->>A: Forward pong
     end
     A->>H: done(result)
-    H-->>UI: live metrics and module counters
-    UI->>H: Stop
-    H->>A: graceful stop
-    H->>B: graceful stop
+    loop health check interval
+        H->>A: health_check
+        A->>H: health_ok
+        H->>B: health_check
+        B->>H: health_ok
+    end
+    UI->>H: Kill guest action
+    H->>A: Kill + bounded restart (if enabled)
+    H-->>UI: live state, health, restart count, and metrics
 ```
+
+The diagram's guest Kill actions simulate a crash. The host checks both supervisor state and
+heartbeat acknowledgements; an unhealthy guest is restarted with bounded exponential backoff.
+After the configured retry budget is exhausted the run is marked failed. Set the retry budget to
+zero to disable recovery; a dashboard Kill then ends the run rather than leaving a dead guest
+silently active.
 
 ### Wasm security model and limits
 

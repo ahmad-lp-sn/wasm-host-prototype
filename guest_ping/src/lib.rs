@@ -17,8 +17,6 @@ extern "C" {
     ) -> i32;
 }
 
-const ROUNDS: u32 = 3;
-
 #[derive(Deserialize, Serialize)]
 struct JsonPayload {
     data: String,
@@ -26,6 +24,7 @@ struct JsonPayload {
 
 thread_local! {
     static PONGS: Cell<u32> = const { Cell::new(0) };
+    static ROUNDS: Cell<u32> = const { Cell::new(3) };
 }
 
 fn send(to: &str, kind: &str, payload: &[u8]) -> i32 {
@@ -66,6 +65,18 @@ pub extern "C" fn handle_message(
     let payload = &buf[from_len + kind_len..];
 
     match kind {
+        b"configure_rounds" => {
+            if payload.len() != 4 {
+                return -1;
+            }
+            let rounds = u32::from_le_bytes(payload.try_into().unwrap());
+            if !(1..=1000).contains(&rounds) {
+                return -1;
+            }
+            ROUNDS.with(|c| c.set(rounds));
+            send("host", "rounds_configured", payload)
+        }
+        b"health_check" => send("host", "health_ok", payload),
         b"start" => {
             PONGS.with(|c| c.set(0));
             send("pong", "ping", payload)
@@ -82,7 +93,7 @@ pub extern "C" fn handle_message(
                 c.set(c.get() + 1);
                 c.get()
             });
-            if count < ROUNDS {
+            if count < ROUNDS.with(Cell::get) {
                 send("pong", "ping", payload)
             } else {
                 let mut out = format!("count={count};").into_bytes();
@@ -98,7 +109,7 @@ pub extern "C" fn handle_message(
                 c.set(c.get() + 1);
                 c.get()
             });
-            if count < ROUNDS {
+            if count < ROUNDS.with(Cell::get) {
                 send("pong", "json_ping", &payload)
             } else {
                 send("host", "json_done", &payload)
