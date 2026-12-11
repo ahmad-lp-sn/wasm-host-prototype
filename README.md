@@ -25,3 +25,34 @@ per-module accounting). Open it directly in a browser. Regenerate it with:
 ./scripts/build-wasm.sh
 cargo run --release -p host --bin experiment   # writes report/report.html (template: report/template.html)
 ```
+
+
+## Configurable benchmark + GitHub Actions artifact
+
+Run locally (sizes must be 1–1024 bytes):
+
+```sh
+cargo run --release -p host --bin benchmark -- \
+  --message-sizes 16,64,256,1024 \
+  --iterations 100 \
+  --throughput-exchanges 1000 \
+  --out benchmark-output/report.html \
+  --json-out benchmark-output/results.json
+```
+
+Each configured size gets its own latency series; the largest configured size is also used
+for warm-up, responsiveness, and throughput measurements. The HTML report is self-contained
+and phone-friendly. The JSON file contains the same raw samples and process/module metrics.
+
+Run the **Wasm host benchmark** workflow from the GitHub Actions tab to download the
+`wasm-benchmark-<run>-<attempt>` artifact. Other workflows can call it as a reusable workflow:
+
+```yaml
+jobs:
+  benchmark:
+    uses: ahmad-lp-sn/wasm-host-prototype/.github/workflows/benchmark.yml@main
+    with:
+      message_sizes: "32,128,512,1024"
+      iterations: 200
+      throughput_exchanges: 2000
+```

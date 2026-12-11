@@ -1,7 +1,7 @@
-//! Runs latency / responsiveness / throughput experiments against the real guest
-//! artifacts and writes a single interactive HTML report.
-//!
-//! usage: experiment [--out report/report.html] [--wasm-dir <dir>]
+// Runs latency / responsiveness / throughput experiments against real guest
+// artifacts and writes a single interactive HTML report.
+//
+// usage: experiment [--out report/report.html] [--wasm-dir <dir>]
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -17,11 +17,12 @@ const TEMPLATE: &str = include_str!("../../../report/template.html");
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Series {
-    id: &'static str,
+    id: String,
     group: &'static str,
-    title: &'static str,
+    title: String,
     description: &'static str,
     samples_us: Vec<u128>,
+    size_bytes: Option<usize>,
 }
 
 struct Sample {
@@ -74,12 +75,38 @@ async fn exchange(sup: &Supervisor, text: &str) -> Result<Duration> {
     Ok(elapsed)
 }
 
-async fn exchanges(sup: &Supervisor, n: usize) -> Result<Vec<u128>> {
+async fn exchanges(sup: &Supervisor, n: usize, payload: &str) -> Result<Vec<u128>> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        out.push(exchange(sup, "hello").await?.as_micros());
+        out.push(exchange(sup, payload).await?.as_micros());
     }
     Ok(out)
+}
+
+fn parse_sizes(s: &str) -> Result<Vec<usize>> {
+    let mut sizes = Vec::new();
+    for part in s.split(',') {
+        let size: usize = part
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid message size `{part}`"))?;
+        ensure!(
+            size > 0 && size <= 1024,
+            "message sizes must be between 1 and 1024 bytes"
+        );
+        ensure!(!sizes.contains(&size), "duplicate message size {size}");
+        sizes.push(size);
+    }
+    ensure!(!sizes.is_empty(), "at least one message size is required");
+    Ok(sizes)
+}
+
+fn payload_title(size: usize) -> String {
+    if size >= 1024 && size.is_multiple_of(1024) {
+        format!("{} KiB payload", size / 1024)
+    } else {
+        format!("{size} B payload")
+    }
 }
 
 fn json_array(values: &[u128]) -> String {
@@ -94,15 +121,45 @@ fn json_str(s: &str) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut out = PathBuf::from("report/report.html");
+    let mut json_out = None;
     let mut wasm_dir = host::default_wasm_dir();
+    let mut sizes = vec![16, 64, 256, 1024];
+    let mut iterations = 100usize;
+    let mut throughput_exchanges = 1000usize;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = args.next().context("--out needs a value")?.into(),
+            "--json-out" => {
+                json_out = Some(PathBuf::from(
+                    args.next().context("--json-out needs a value")?,
+                ))
+            }
             "--wasm-dir" => wasm_dir = args.next().context("--wasm-dir needs a value")?.into(),
+            "--message-sizes" => {
+                sizes = parse_sizes(&args.next().context("--message-sizes needs a value")?)?
+            }
+            "--iterations" => {
+                iterations = args.next().context("--iterations needs a value")?.parse()?;
+                ensure!(
+                    iterations > 0 && iterations <= 10_000,
+                    "iterations must be between 1 and 10000"
+                );
+            }
+            "--throughput-exchanges" => {
+                throughput_exchanges = args
+                    .next()
+                    .context("--throughput-exchanges needs a value")?
+                    .parse()?;
+                ensure!(
+                    throughput_exchanges > 0 && throughput_exchanges <= 100_000,
+                    "throughput exchanges must be between 1 and 100000"
+                );
+            }
             other => anyhow::bail!("unknown argument `{other}`"),
         }
     }
+    ensure!(!sizes.is_empty(), "at least one message size is required");
     host::set_quiet(true);
 
     let config = SandboxConfig::default();
@@ -148,11 +205,12 @@ async fn main() -> Result<()> {
     let wasm = |name: &str| wasm_dir.join(format!("guest_{name}.wasm"));
     let mut series = Vec::new();
     let mut scalars: Vec<(String, f64, &str)> = Vec::new();
+    let representative = "a".repeat(*sizes.iter().max().expect("message sizes are non-empty"));
 
     phase("spawn/stop cycles");
     eprintln!("spawn/stop latency");
     let (mut spawn, mut stop) = (Vec::new(), Vec::new());
-    for _ in 0..30 {
+    for _ in 0..iterations {
         let t = Instant::now();
         sup.spawn_module(ModuleSpec::from_path("tmp", wasm("ping")))
             .await?;
@@ -162,62 +220,61 @@ async fn main() -> Result<()> {
         stop.push(t.elapsed().as_micros());
     }
     series.push(Series {
-        id: "spawn",
+        id: "spawn".into(),
         group: "lifecycle",
-        title: "Module spawn",
+        title: "Module spawn".into(),
         description: "spawn_module: read .wasm, compile, instantiate, register, start task.",
         samples_us: spawn,
+        size_bytes: None,
     });
     series.push(Series {
-        id: "stop",
+        id: "stop".into(),
         group: "lifecycle",
-        title: "Graceful stop",
+        title: "Graceful stop".into(),
         description: "stop_module on an idle module, until its task has exited.",
         samples_us: stop,
+        size_bytes: None,
     });
 
     sup.spawn_module(ModuleSpec::from_path("ping", wasm("ping")))
         .await?;
     sup.spawn_module(ModuleSpec::from_path("pong", wasm("pong")))
         .await?;
-    exchanges(&sup, 20).await?; // warm-up
+    exchanges(&sup, 20, &representative).await?; // warm-up
 
     phase("baseline exchanges");
     eprintln!("baseline round trip");
-    let baseline = exchanges(&sup, 300).await?;
+    let baseline = exchanges(&sup, iterations, &representative).await?;
     series.push(Series {
-        id: "roundtrip",
+        id: "roundtrip".into(),
         group: "latency",
-        title: "Ping-pong exchange",
+        title: format!("Ping-pong ({} B)", representative.len()),
         description: "host -> ping -> pong -> ping -> pong -> ping -> pong -> ping -> host (8 routed messages, 3 round trips).",
         samples_us: baseline.clone(),
+        size_bytes: Some(representative.len()),
     });
 
     phase("payload sizes");
-    for (id, bytes, title) in [
-        ("payload_16", 16usize, "16 B payload"),
-        ("payload_1k", 1024, "1 KiB payload"),
-        ("payload_16k", 16 * 1024, "16 KiB payload"),
-        ("payload_256k", 256 * 1024, "256 KiB payload"),
-    ] {
-        let text = "a".repeat(bytes);
+    for bytes in &sizes {
+        let text = "a".repeat(*bytes);
         let mut samples = Vec::new();
-        for _ in 0..60 {
+        for _ in 0..iterations {
             samples.push(exchange(&sup, &text).await?.as_micros());
         }
         series.push(Series {
-            id,
+            id: format!("payload_{bytes}"),
             group: "payload",
-            title,
-            description: "Full ping-pong exchange (8 hops) carrying this payload size; each hop copies it through host and guest memory.",
+            title: payload_title(*bytes),
+            description: "Full ping-pong exchange (8 routed messages) carrying this payload size; each hop copies it through host and guest memory.",
             samples_us: samples,
+            size_bytes: Some(*bytes),
         });
     }
 
     phase("kill loop");
     eprintln!("kill latency + responsiveness");
     let mut kill = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..iterations {
         sup.spawn_module(ModuleSpec::from_path("hang", wasm("hang")))
             .await?;
         sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", Vec::new()))
@@ -228,11 +285,12 @@ async fn main() -> Result<()> {
         kill.push(t.elapsed().as_micros());
     }
     series.push(Series {
-        id: "kill",
+        id: "kill".into(),
         group: "lifecycle",
-        title: "Preemptive kill",
+        title: "Preemptive kill".into(),
         description: "kill_module on a module spinning in an infinite loop (50 ms into its call).",
         samples_us: kill,
+        size_bytes: None,
     });
 
     phase("peers while hang spins");
@@ -241,67 +299,103 @@ async fn main() -> Result<()> {
     sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", Vec::new()))
         .await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let during = exchanges(&sup, 300).await?;
+    let during = exchanges(&sup, iterations, &representative).await?;
     sup.kill_module("hang").await?;
     phase("peers after kill");
-    let after = exchanges(&sup, 300).await?;
+    let after = exchanges(&sup, iterations, &representative).await?;
     for (id, title, description, samples) in [
         (
             "resp_before",
-            "Before hang",
+            format!("Before hang ({} B)", representative.len()),
             "Peer exchange latency with no runaway module.",
             baseline,
         ),
         (
             "resp_during",
-            "During hang",
+            format!("During hang ({} B)", representative.len()),
             "Peer exchange latency while `hang` spins in an infinite loop.",
             during,
         ),
         (
             "resp_after",
-            "After kill",
+            format!("After kill ({} B)", representative.len()),
             "Peer exchange latency after `hang` was killed.",
             after,
         ),
     ] {
         series.push(Series {
-            id,
+            id: id.into(),
             group: "responsiveness",
             title,
             description,
             samples_us: samples,
+            size_bytes: Some(representative.len()),
         });
     }
 
-    phase("throughput burst");
+    phase("throughput by payload size");
     eprintln!("throughput");
-    let before: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
-    let total = 1000usize;
-    let window = 16usize;
-    let started = Instant::now();
-    let (mut sent, mut done) = (0, 0);
-    while done < total {
-        while sent < total && sent - done < window {
+    for bytes in &sizes {
+        let text = "a".repeat(*bytes);
+        let before: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
+        let mut samples = Vec::with_capacity(throughput_exchanges);
+        let started = Instant::now();
+        for _ in 0..throughput_exchanges {
+            let exchange_started = Instant::now();
             sup.send_to_module(
                 "ping",
-                Envelope::new(HOST_ID, "ping", "start", b"load".to_vec()),
+                Envelope::new(HOST_ID, "ping", "start", text.as_bytes()),
             )
             .await?;
-            sent += 1;
+            let done = sup
+                .recv_host(WAIT)
+                .await
+                .context("throughput run stalled")?;
+            let expected = format!("count=3;{}!!!", text.to_ascii_uppercase());
+            ensure!(
+                done.kind == "done" && done.payload == expected.as_bytes(),
+                "invalid reply during {bytes}-byte throughput run"
+            );
+            samples.push(exchange_started.elapsed().as_micros());
         }
-        sup.recv_host(WAIT)
-            .await
-            .context("throughput run stalled")?;
-        done += 1;
+        let secs = started.elapsed().as_secs_f64();
+        let after_count: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
+        let delivered = after_count - before;
+        ensure!(
+            delivered == (throughput_exchanges * 7) as u64,
+            "expected {} module deliveries for {bytes}-byte run, observed {delivered}",
+            throughput_exchanges * 7
+        );
+        let suffix = format!("({bytes} B)");
+        scalars.push((
+            format!("Exchanges / second {suffix}"),
+            throughput_exchanges as f64 / secs,
+            "ex/s",
+        ));
+        scalars.push((
+            format!("Module deliveries / second {suffix}"),
+            delivered as f64 / secs,
+            "msg/s",
+        ));
+        scalars.push((
+            format!("Throughput run duration {suffix}"),
+            secs * 1000.0,
+            "ms",
+        ));
+        scalars.push((
+            format!("Module deliveries {suffix}"),
+            delivered as f64,
+            "msgs",
+        ));
+        series.push(Series {
+            id: format!("throughput_{bytes}"),
+            group: "throughput",
+            title: format!("Throughput samples ({bytes} B)"),
+            description: "Individual sequential ping-pong round-trip latency samples collected during the throughput run.",
+            samples_us: samples,
+            size_bytes: Some(*bytes),
+        });
     }
-    let secs = started.elapsed().as_secs_f64();
-    let after_count: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
-    let delivered = (after_count - before) as f64;
-    scalars.push(("Exchanges / second".into(), total as f64 / secs, "ex/s"));
-    scalars.push(("Messages / second".into(), delivered / secs, "msg/s"));
-    scalars.push(("Throughput run duration".into(), secs * 1000.0, "ms"));
-    scalars.push(("Messages delivered in run".into(), delivered, "msgs"));
 
     phase("idle");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -333,19 +427,21 @@ async fn main() -> Result<()> {
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     write!(
         json,
-        "{{\"meta\":{{\"generated_unix\":{generated},\"os\":{},\"arch\":{},\"cpus\":{cpus},\"epoch_ms\":{epoch_ms}}},\"series\":[",
+        "{{\"meta\":{{\"generated_unix\":{generated},\"os\":{},\"arch\":{},\"cpus\":{cpus},\"epoch_ms\":{epoch_ms},\"iterations\":{iterations},\"throughput_exchanges\":{throughput_exchanges},\"message_sizes\":[{}]}},\"series\":[",
         json_str(std::env::consts::OS),
         json_str(std::env::consts::ARCH),
+        sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
     )?;
     let items: Vec<String> = series
         .iter()
         .map(|s| {
             format!(
-                "{{\"id\":{},\"group\":{},\"title\":{},\"description\":{},\"samples_us\":{}}}",
-                json_str(s.id),
+                "{{\"id\":{},\"group\":{},\"title\":{},\"description\":{},\"size_bytes\":{},\"samples_us\":{}}}",
+                json_str(&s.id),
                 json_str(s.group),
-                json_str(s.title),
+                json_str(&s.title),
                 json_str(s.description),
+                s.size_bytes.map_or_else(|| "null".into(), |n| n.to_string()),
                 json_array(&s.samples_us)
             )
         })
@@ -408,6 +504,29 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&out, TEMPLATE.replace("__DATA__", &json))?;
+    if let Some(json_out) = json_out {
+        if let Some(dir) = json_out.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(json_out, json)?;
+    }
     eprintln!("wrote {}", out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sizes;
+
+    #[test]
+    fn parses_configured_message_sizes() {
+        assert_eq!(parse_sizes("16, 128,1024").unwrap(), [16, 128, 1024]);
+    }
+
+    #[test]
+    fn rejects_invalid_message_sizes() {
+        for input in ["", "0", "1025", "16,16", "abc"] {
+            assert!(parse_sizes(input).is_err(), "accepted {input:?}");
+        }
+    }
 }

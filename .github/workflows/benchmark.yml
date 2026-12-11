@@ -1,0 +1,89 @@
+name: Wasm host benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      message_sizes:
+        description: Comma-separated payload sizes in bytes (1–1024), e.g. 16,64,256,1024
+        required: true
+        type: string
+        default: "16,64,256,1024"
+      iterations:
+        description: Samples per latency series (1–10000)
+        required: true
+        type: number
+        default: 100
+      throughput_exchanges:
+        description: Number of exchanges in the throughput run (1–100000)
+        required: true
+        type: number
+        default: 1000
+  workflow_call:
+    inputs:
+      message_sizes:
+        description: Comma-separated payload sizes in bytes (1–1024)
+        required: false
+        type: string
+        default: "16,64,256,1024"
+      iterations:
+        description: Samples per latency series (1–10000)
+        required: false
+        type: number
+        default: 100
+      throughput_exchanges:
+        description: Number of exchanges in the throughput run (1–100000)
+        required: false
+        type: number
+        default: 1000
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust and Wasm target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo files
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-benchmark-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-benchmark-
+
+      - name: Build guest Wasm artifacts
+        run: ./scripts/build-wasm.sh
+
+      - name: Run benchmark
+        env:
+          MESSAGE_SIZES: ${{ inputs.message_sizes }}
+          ITERATIONS: ${{ inputs.iterations }}
+          THROUGHPUT_EXCHANGES: ${{ inputs.throughput_exchanges }}
+        run: |
+          mkdir -p benchmark-output
+          cargo run --release -p host --bin benchmark -- \
+            --message-sizes "$MESSAGE_SIZES" \
+            --iterations "$ITERATIONS" \
+            --throughput-exchanges "$THROUGHPUT_EXCHANGES" \
+            --out benchmark-output/report.html \
+            --json-out benchmark-output/results.json
+
+      - name: Upload downloadable benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-output/
+          if-no-files-found: error
+          retention-days: 30
