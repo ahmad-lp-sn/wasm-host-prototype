@@ -1,0 +1,198 @@
+//! Async message routing between the host and module inboxes.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use thiserror::Error;
+use tokio::sync::mpsc::{self, error::TrySendError};
+
+/// Identifier used for the host's own endpoint.
+pub const HOST_ID: &str = "host";
+
+/// Maximum number of routed envelopes retained in the trace.
+const TRACE_LIMIT: usize = 4096;
+
+static MESSAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// A routed message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub message_id: String,
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub payload: Vec<u8>,
+}
+
+impl Envelope {
+    pub fn new(
+        from: impl Into<String>,
+        to: impl Into<String>,
+        kind: impl Into<String>,
+        payload: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            message_id: format!("msg-{}", MESSAGE_COUNTER.fetch_add(1, Ordering::Relaxed)),
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            payload: payload.into(),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RouterError {
+    #[error("unknown recipient `{0}`")]
+    UnknownRecipient(String),
+    #[error("inbox of `{0}` is full")]
+    ChannelFull(String),
+    #[error("inbox of `{0}` is closed")]
+    ChannelClosed(String),
+    #[error("endpoint `{0}` is already registered")]
+    DuplicateEndpoint(String),
+}
+
+/// Thread-safe registry mapping module ids to bounded inbox senders.
+#[derive(Clone, Default)]
+pub struct Router {
+    endpoints: Arc<RwLock<HashMap<String, mpsc::Sender<Envelope>>>>,
+    trace: Arc<Mutex<Vec<Envelope>>>,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an endpoint and returns the receiving half of its inbox.
+    pub fn register(
+        &self,
+        id: &str,
+        capacity: usize,
+    ) -> Result<mpsc::Receiver<Envelope>, RouterError> {
+        let mut endpoints = self.endpoints.write().unwrap();
+        if endpoints.contains_key(id) {
+            return Err(RouterError::DuplicateEndpoint(id.to_string()));
+        }
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        endpoints.insert(id.to_string(), tx);
+        println!("[ROUTER] registered endpoint {id}");
+        Ok(rx)
+    }
+
+    pub fn unregister(&self, id: &str) -> bool {
+        let removed = self.endpoints.write().unwrap().remove(id).is_some();
+        if removed {
+            println!("[ROUTER] unregistered endpoint {id}");
+        }
+        removed
+    }
+
+    pub fn is_registered(&self, id: &str) -> bool {
+        self.endpoints.read().unwrap().contains_key(id)
+    }
+
+    /// Non-blocking delivery; never panics and never waits on a full inbox.
+    pub fn route(&self, envelope: Envelope) -> Result<(), RouterError> {
+        let sender = self.endpoints.read().unwrap().get(&envelope.to).cloned();
+        let Some(sender) = sender else {
+            return Err(RouterError::UnknownRecipient(envelope.to));
+        };
+        let to = envelope.to.clone();
+        let traced = envelope.clone();
+        match sender.try_send(envelope) {
+            Ok(()) => {
+                println!(
+                    "[ROUTER] {} -> {} kind={} bytes={}",
+                    traced.from,
+                    traced.to,
+                    traced.kind,
+                    traced.payload.len()
+                );
+                let mut trace = self.trace.lock().unwrap();
+                if trace.len() < TRACE_LIMIT {
+                    trace.push(traced);
+                }
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => Err(RouterError::ChannelFull(to)),
+            Err(TrySendError::Closed(_)) => Err(RouterError::ChannelClosed(to)),
+        }
+    }
+
+    /// Every envelope successfully routed so far (bounded).
+    pub fn trace(&self) -> Vec<Envelope> {
+        self.trace.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn routes_between_two_endpoints() {
+        let router = Router::new();
+        let mut a = router.register("a", 4).unwrap();
+        let mut b = router.register("b", 4).unwrap();
+
+        router
+            .route(Envelope::new("a", "b", "hello", b"x".to_vec()))
+            .unwrap();
+        router
+            .route(Envelope::new("b", "a", "reply", b"y".to_vec()))
+            .unwrap();
+
+        let got_b = b.recv().await.unwrap();
+        assert_eq!((got_b.from.as_str(), got_b.kind.as_str()), ("a", "hello"));
+        assert_eq!(got_b.payload, b"x");
+        let got_a = a.recv().await.unwrap();
+        assert_eq!((got_a.from.as_str(), got_a.kind.as_str()), ("b", "reply"));
+        assert_eq!(router.trace().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_registration_is_rejected() {
+        let router = Router::new();
+        let _rx = router.register("a", 1).unwrap();
+        assert_eq!(
+            router.register("a", 1).unwrap_err(),
+            RouterError::DuplicateEndpoint("a".into())
+        );
+    }
+
+    #[test]
+    fn unknown_recipient_errors() {
+        let router = Router::new();
+        let err = router
+            .route(Envelope::new("a", "nobody", "k", vec![]))
+            .unwrap_err();
+        assert_eq!(err, RouterError::UnknownRecipient("nobody".into()));
+    }
+
+    #[test]
+    fn closed_receiver_errors() {
+        let router = Router::new();
+        let rx = router.register("a", 1).unwrap();
+        drop(rx);
+        let err = router
+            .route(Envelope::new("x", "a", "k", vec![]))
+            .unwrap_err();
+        assert_eq!(err, RouterError::ChannelClosed("a".into()));
+    }
+
+    #[test]
+    fn full_channel_errors_and_unregister_removes() {
+        let router = Router::new();
+        let _rx = router.register("a", 1).unwrap();
+        router.route(Envelope::new("x", "a", "k", vec![])).unwrap();
+        let err = router
+            .route(Envelope::new("x", "a", "k", vec![]))
+            .unwrap_err();
+        assert_eq!(err, RouterError::ChannelFull("a".into()));
+        assert!(router.unregister("a"));
+        assert!(!router.is_registered("a"));
+    }
+}

@@ -1,0 +1,191 @@
+//! End-to-end tests driving real `.wasm` guest artifacts.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use host::router::{Envelope, HOST_ID};
+use host::sandbox::{Sandbox, SandboxConfig};
+use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
+
+const WAIT: Duration = Duration::from_secs(5);
+const GUESTS: [&str; 3] = ["guest_ping", "guest_pong", "guest_hang"];
+
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target")))
+}
+
+fn find_wasm(name: &str) -> Option<PathBuf> {
+    let base = target_dir().join("wasm32-unknown-unknown");
+    ["release", "debug"]
+        .iter()
+        .map(|profile| base.join(profile).join(format!("{name}.wasm")))
+        .find(|path| path.metadata().is_ok_and(|m| m.len() > 0))
+}
+
+/// Builds the guests on first use if the artifacts are not there yet.
+fn wasm(name: &str) -> PathBuf {
+    static BUILD: Once = Once::new();
+    BUILD.call_once(|| {
+        if GUESTS.iter().all(|g| find_wasm(g).is_some()) {
+            return;
+        }
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+            .args(["-p", "guest_ping", "-p", "guest_pong", "-p", "guest_hang"])
+            .status()
+            .expect("failed to run cargo");
+        assert!(status.success(), "building wasm guests failed");
+    });
+    find_wasm(name).unwrap_or_else(|| panic!("{name}.wasm not found; run scripts/build-wasm.sh"))
+}
+
+fn supervisor() -> Supervisor {
+    Supervisor::new(Sandbox::new(SandboxConfig::default()).unwrap())
+}
+
+async fn spawn(sup: &Supervisor, id: &str, guest: &str) {
+    sup.spawn_module(ModuleSpec::from_path(id, wasm(guest)))
+        .await
+        .unwrap();
+}
+
+async fn run_exchange(sup: &Supervisor, text: &str) -> Envelope {
+    sup.send_to_module(
+        "ping",
+        Envelope::new(HOST_ID, "ping", "start", text.as_bytes()),
+    )
+    .await
+    .unwrap();
+    sup.recv_host(WAIT).await.expect("ping never reported done")
+}
+
+#[tokio::test]
+async fn ping_pong_payload_routing() {
+    let sup = supervisor();
+    spawn(&sup, "ping", "guest_ping").await;
+    spawn(&sup, "pong", "guest_pong").await;
+
+    let done = run_exchange(&sup, "hello").await;
+    assert_eq!((done.from.as_str(), done.kind.as_str()), ("ping", "done"));
+    assert_eq!(done.payload, b"count=3;HELLO!!!");
+
+    let trace: Vec<_> = sup
+        .router()
+        .trace()
+        .into_iter()
+        .map(|e| (e.from, e.to, e.kind, String::from_utf8(e.payload).unwrap()))
+        .collect();
+    let step = |from: &str, to: &str, kind: &str, payload: &str| {
+        (
+            from.to_string(),
+            to.to_string(),
+            kind.to_string(),
+            payload.to_string(),
+        )
+    };
+    assert_eq!(
+        trace,
+        vec![
+            step("host", "ping", "start", "hello"),
+            step("ping", "pong", "ping", "hello"),
+            step("pong", "ping", "pong", "HELLO!"),
+            step("ping", "pong", "ping", "HELLO!"),
+            step("pong", "ping", "pong", "HELLO!!"),
+            step("ping", "pong", "ping", "HELLO!!"),
+            step("pong", "ping", "pong", "HELLO!!!"),
+            step("ping", "host", "done", "count=3;HELLO!!!"),
+        ]
+    );
+
+    let status = sup.list_modules();
+    let ping = status.iter().find(|m| m.id == "ping").unwrap();
+    let pong = status.iter().find(|m| m.id == "pong").unwrap();
+    assert_eq!((ping.messages_received, ping.messages_sent), (4, 4));
+    assert_eq!((pong.messages_received, pong.messages_sent), (3, 3));
+}
+
+#[tokio::test]
+async fn kill_runaway_module_and_host_survives() {
+    let sup = supervisor();
+    spawn(&sup, "ping", "guest_ping").await;
+    spawn(&sup, "pong", "guest_pong").await;
+    spawn(&sup, "hang", "guest_hang").await;
+
+    sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", vec![]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = Instant::now();
+    sup.kill_module("hang").await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(sup
+        .send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", vec![]))
+        .await
+        .is_err());
+
+    let done = run_exchange(&sup, "alive").await;
+    assert_eq!(done.payload, b"count=3;ALIVE!!!");
+    let hang = sup
+        .list_modules()
+        .into_iter()
+        .find(|m| m.id == "hang")
+        .unwrap();
+    assert_eq!(hang.state, ModuleState::Killed);
+}
+
+#[tokio::test]
+async fn graceful_stop_and_restart() {
+    let sup = supervisor();
+    spawn(&sup, "ping", "guest_ping").await;
+    spawn(&sup, "pong", "guest_pong").await;
+    assert_eq!(run_exchange(&sup, "one").await.payload, b"count=3;ONE!!!");
+
+    sup.stop_module("ping", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(sup
+        .send_to_module(
+            "ping",
+            Envelope::new(HOST_ID, "ping", "start", b"x".to_vec())
+        )
+        .await
+        .is_err());
+
+    spawn(&sup, "ping", "guest_ping").await;
+    assert_eq!(run_exchange(&sup, "two").await.payload, b"count=3;TWO!!!");
+}
+
+#[test]
+fn binary_prints_required_markers() {
+    for g in GUESTS {
+        wasm(g);
+    }
+    let wasm_dir = wasm("guest_ping").parent().unwrap().to_path_buf();
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .arg("--wasm-dir")
+        .arg(wasm_dir)
+        .output()
+        .expect("failed to run host binary");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "host exited with {:?}\n{text}",
+        output.status
+    );
+    for marker in [
+        "[RESULT] ping-pong completed",
+        "[RESULT] killed runaway module hang",
+        "[RESULT] host healthy",
+    ] {
+        assert!(text.contains(marker), "missing `{marker}` in:\n{text}");
+    }
+}

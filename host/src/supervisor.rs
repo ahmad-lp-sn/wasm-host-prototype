@@ -1,0 +1,478 @@
+//! Module lifecycle: spawn, message, graceful stop and preemptive kill.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::router::{Envelope, Router, RouterError, HOST_ID};
+use crate::sandbox::{ModuleControl, Sandbox};
+
+const INBOX_CAPACITY: usize = 64;
+
+#[derive(Debug, Error)]
+pub enum SupervisorError {
+    #[error("module `{0}` is already running")]
+    DuplicateModule(String),
+    #[error("unknown module `{0}`")]
+    UnknownModule(String),
+    #[error("module `{0}` is not running")]
+    NotRunning(String),
+    #[error("module `{0}` did not stop within {1:?}")]
+    StopTimeout(String, Duration),
+    #[error("failed to load module `{id}`: {reason}")]
+    Load { id: String, reason: String },
+    #[error(transparent)]
+    Router(#[from] RouterError),
+}
+
+pub type Result<T> = std::result::Result<T, SupervisorError>;
+
+#[derive(Debug, Clone)]
+pub enum ModuleSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleSpec {
+    pub id: String,
+    pub source: ModuleSource,
+}
+
+impl ModuleSpec {
+    pub fn from_path(id: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            id: id.into(),
+            source: ModuleSource::Path(path.into()),
+        }
+    }
+
+    pub fn from_bytes(id: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            id: id.into(),
+            source: ModuleSource::Bytes(bytes.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleState {
+    Running,
+    Stopped,
+    Killed,
+    Faulted,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleInfo {
+    pub id: String,
+    pub state: ModuleState,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleStatus {
+    pub id: String,
+    pub state: ModuleState,
+    pub messages_received: u64,
+    pub messages_sent: u64,
+}
+
+struct Shared {
+    state: Mutex<ModuleState>,
+    received: AtomicU64,
+    control: Arc<ModuleControl>,
+}
+
+impl Shared {
+    fn state(&self) -> ModuleState {
+        *self.state.lock().unwrap()
+    }
+
+    fn set_state(&self, state: ModuleState) {
+        *self.state.lock().unwrap() = state;
+    }
+}
+
+struct ModuleEntry {
+    shared: Arc<Shared>,
+    stop_tx: Option<oneshot::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+pub struct Supervisor {
+    sandbox: Arc<Sandbox>,
+    router: Router,
+    modules: Mutex<HashMap<String, ModuleEntry>>,
+    host_inbox: tokio::sync::Mutex<mpsc::Receiver<Envelope>>,
+}
+
+impl Supervisor {
+    pub fn new(sandbox: Arc<Sandbox>) -> Self {
+        let router = Router::new();
+        let host_inbox = router
+            .register(HOST_ID, 1024)
+            .expect("fresh router has no endpoints");
+        Self {
+            sandbox,
+            router,
+            modules: Mutex::new(HashMap::new()),
+            host_inbox: tokio::sync::Mutex::new(host_inbox),
+        }
+    }
+
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// Waits for the next message addressed to the host.
+    pub async fn recv_host(&self, timeout: Duration) -> Option<Envelope> {
+        let mut inbox = self.host_inbox.lock().await;
+        tokio::time::timeout(timeout, inbox.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn spawn_module(&self, spec: ModuleSpec) -> Result<ModuleInfo> {
+        let id = spec.id.clone();
+        let load_err = |e: &dyn std::fmt::Display| SupervisorError::Load {
+            id: id.clone(),
+            reason: format!("{e:#}"),
+        };
+
+        if self.is_running(&id) {
+            return Err(SupervisorError::DuplicateModule(id));
+        }
+
+        let bytes = match spec.source {
+            ModuleSource::Bytes(bytes) => bytes,
+            ModuleSource::Path(path) => tokio::fs::read(&path)
+                .await
+                .map_err(|e| load_err(&format!("{}: {e}", path.display())))?,
+        };
+        let module = self
+            .sandbox
+            .compile(&bytes)
+            .map_err(|e| load_err(&format!("{e:#}")))?;
+
+        let control = Arc::new(ModuleControl::default());
+        let guest = self
+            .sandbox
+            .instantiate(&id, &module, self.router.clone(), control.clone())
+            .await
+            .map_err(|e| load_err(&format!("{e:#}")))?;
+
+        let shared = Arc::new(Shared {
+            state: Mutex::new(ModuleState::Running),
+            received: AtomicU64::new(0),
+            control,
+        });
+        let (stop_tx, stop_rx) = oneshot::channel();
+
+        // Hold the registry lock while registering so concurrent spawns of the
+        // same id cannot both succeed.
+        let mut modules = self.modules.lock().unwrap();
+        if modules
+            .get(&id)
+            .is_some_and(|m| m.shared.state() == ModuleState::Running)
+        {
+            return Err(SupervisorError::DuplicateModule(id));
+        }
+        let inbox = self.router.register(&id, INBOX_CAPACITY)?;
+        let handle = tokio::spawn(run_module(
+            id.clone(),
+            guest,
+            inbox,
+            stop_rx,
+            shared.clone(),
+            self.router.clone(),
+        ));
+        modules.insert(
+            id.clone(),
+            ModuleEntry {
+                shared,
+                stop_tx: Some(stop_tx),
+                handle: Some(handle),
+            },
+        );
+        println!("[SUPERVISOR] spawned module {id}");
+        Ok(ModuleInfo {
+            id,
+            state: ModuleState::Running,
+        })
+    }
+
+    pub async fn send_to_module(&self, module_id: &str, envelope: Envelope) -> Result<()> {
+        if !self.is_running(module_id) {
+            return Err(SupervisorError::UnknownModule(module_id.to_string()));
+        }
+        let mut envelope = envelope;
+        envelope.to = module_id.to_string();
+        self.router.route(envelope)?;
+        Ok(())
+    }
+
+    pub async fn stop_module(&self, module_id: &str, timeout: Duration) -> Result<()> {
+        let (stop_tx, mut handle) = {
+            let mut modules = self.modules.lock().unwrap();
+            let entry = modules
+                .get_mut(module_id)
+                .ok_or_else(|| SupervisorError::UnknownModule(module_id.to_string()))?;
+            if entry.shared.state() != ModuleState::Running {
+                return Err(SupervisorError::NotRunning(module_id.to_string()));
+            }
+            (entry.stop_tx.take(), entry.handle.take())
+        };
+        let Some(mut join) = handle.take() else {
+            return Err(SupervisorError::NotRunning(module_id.to_string()));
+        };
+        if let Some(tx) = stop_tx {
+            let _ = tx.send(());
+        }
+        println!("[SUPERVISOR] stopping module {module_id}");
+
+        match tokio::time::timeout(timeout, &mut join).await {
+            Ok(_) => {
+                println!("[SUPERVISOR] module {module_id} stopped");
+                Ok(())
+            }
+            Err(_) => {
+                // Keep the handle so the caller can escalate to `kill_module`.
+                if let Some(entry) = self.modules.lock().unwrap().get_mut(module_id) {
+                    entry.handle = Some(join);
+                }
+                Err(SupervisorError::StopTimeout(module_id.to_string(), timeout))
+            }
+        }
+    }
+
+    pub async fn kill_module(&self, module_id: &str) -> Result<()> {
+        let (shared, handle) = {
+            let mut modules = self.modules.lock().unwrap();
+            let entry = modules
+                .get_mut(module_id)
+                .ok_or_else(|| SupervisorError::UnknownModule(module_id.to_string()))?;
+            if entry.shared.state() != ModuleState::Running {
+                return Err(SupervisorError::NotRunning(module_id.to_string()));
+            }
+            entry.stop_tx = None;
+            (entry.shared.clone(), entry.handle.take())
+        };
+
+        // The kill flag traps an in-flight Wasm call at the next epoch tick;
+        // aborting cancels the task at its next yield point.
+        shared.control.kill.store(true, Ordering::Relaxed);
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.router.unregister(module_id);
+        shared.set_state(ModuleState::Killed);
+        println!("[SUPERVISOR] killed module {module_id}");
+        Ok(())
+    }
+
+    pub fn list_modules(&self) -> Vec<ModuleStatus> {
+        let modules = self.modules.lock().unwrap();
+        let mut list: Vec<_> = modules
+            .iter()
+            .map(|(id, entry)| ModuleStatus {
+                id: id.clone(),
+                state: entry.shared.state(),
+                messages_received: entry.shared.received.load(Ordering::Relaxed),
+                messages_sent: entry.shared.control.sent.load(Ordering::Relaxed),
+            })
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    fn is_running(&self, id: &str) -> bool {
+        self.modules
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|m| m.shared.state() == ModuleState::Running)
+    }
+}
+
+async fn run_module(
+    id: String,
+    mut guest: crate::sandbox::GuestInstance,
+    mut inbox: mpsc::Receiver<Envelope>,
+    mut stop_rx: oneshot::Receiver<()>,
+    shared: Arc<Shared>,
+    router: Router,
+) {
+    let final_state = loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop_rx => break ModuleState::Stopped,
+            message = inbox.recv() => {
+                let Some(envelope) = message else { break ModuleState::Stopped };
+                shared.received.fetch_add(1, Ordering::Relaxed);
+                match guest.deliver(&envelope).await {
+                    Ok(0) => {}
+                    Ok(code) => println!("[SANDBOX] module {id} returned status {code}"),
+                    Err(err) => {
+                        println!("[SANDBOX] module {id} trapped: {err:#}");
+                        break ModuleState::Faulted;
+                    }
+                }
+            }
+        }
+    };
+    router.unregister(&id);
+    shared.set_state(final_state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::SandboxConfig;
+    use crate::test_support::{echo_wat, hang_wat};
+    use std::time::Instant;
+
+    fn supervisor() -> Supervisor {
+        let sandbox = Sandbox::new(SandboxConfig {
+            call_timeout: Duration::from_secs(10),
+            ..SandboxConfig::default()
+        })
+        .unwrap();
+        Supervisor::new(sandbox)
+    }
+
+    fn state_of(sup: &Supervisor, id: &str) -> ModuleState {
+        sup.list_modules()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .state
+    }
+
+    #[tokio::test]
+    async fn spawn_send_and_receive() {
+        let sup = supervisor();
+        let info = sup
+            .spawn_module(ModuleSpec::from_bytes("echo", echo_wat()))
+            .await
+            .unwrap();
+        assert_eq!(info.state, ModuleState::Running);
+
+        sup.send_to_module(
+            "echo",
+            Envelope::new(HOST_ID, "echo", "ping", b"abc".to_vec()),
+        )
+        .await
+        .unwrap();
+        let reply = sup.recv_host(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(reply.from, "echo");
+        assert_eq!(reply.kind, "echo");
+        assert_eq!(reply.payload, b"abc");
+
+        let status = &sup.list_modules()[0];
+        assert_eq!(status.messages_received, 1);
+        assert_eq!(status.messages_sent, 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_are_rejected() {
+        let sup = supervisor();
+        sup.spawn_module(ModuleSpec::from_bytes("echo", echo_wat()))
+            .await
+            .unwrap();
+        let err = sup
+            .spawn_module(ModuleSpec::from_bytes("echo", echo_wat()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SupervisorError::DuplicateModule(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stop_is_graceful_and_blocks_new_messages() {
+        let sup = supervisor();
+        sup.spawn_module(ModuleSpec::from_bytes("echo", echo_wat()))
+            .await
+            .unwrap();
+        sup.stop_module("echo", Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert_eq!(state_of(&sup, "echo"), ModuleState::Stopped);
+        assert!(sup
+            .send_to_module("echo", Envelope::new(HOST_ID, "echo", "k", vec![]))
+            .await
+            .is_err());
+        assert!(matches!(
+            sup.stop_module("nope", Duration::from_secs(1)).await,
+            Err(SupervisorError::UnknownModule(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn kill_interrupts_looping_module_and_allows_respawn() {
+        let sup = supervisor();
+        sup.spawn_module(ModuleSpec::from_bytes("hang", hang_wat()))
+            .await
+            .unwrap();
+        sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", vec![]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let started = Instant::now();
+        sup.kill_module("hang").await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(state_of(&sup, "hang"), ModuleState::Killed);
+        assert!(!sup.router().is_registered("hang"));
+
+        sup.spawn_module(ModuleSpec::from_bytes("hang", echo_wat()))
+            .await
+            .unwrap();
+        sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "k", b"z".to_vec()))
+            .await
+            .unwrap();
+        assert!(sup.recv_host(Duration::from_secs(2)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn trapping_module_is_faulted_and_peers_survive() {
+        let sandbox = Sandbox::new(SandboxConfig {
+            call_timeout: Duration::from_millis(100),
+            ..SandboxConfig::default()
+        })
+        .unwrap();
+        let sup = Supervisor::new(sandbox);
+        sup.spawn_module(ModuleSpec::from_bytes("hang", hang_wat()))
+            .await
+            .unwrap();
+        sup.spawn_module(ModuleSpec::from_bytes("echo", echo_wat()))
+            .await
+            .unwrap();
+        sup.send_to_module("hang", Envelope::new(HOST_ID, "hang", "work", vec![]))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state_of(&sup, "hang") != ModuleState::Faulted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("hang should fault on epoch deadline");
+
+        sup.send_to_module("echo", Envelope::new(HOST_ID, "echo", "k", b"ok".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sup.recv_host(Duration::from_secs(2)).await.unwrap().payload,
+            b"ok"
+        );
+    }
+}

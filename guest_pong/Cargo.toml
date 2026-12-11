@@ -1,0 +1,11 @@
+[package]
+name = "guest_pong"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+# Guests import host functions, so they can only be linked as Wasm.
+test = false
+doctest = false

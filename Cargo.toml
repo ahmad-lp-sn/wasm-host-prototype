@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["host", "guest_ping", "guest_pong", "guest_hang"]
+
+[profile.release]
+opt-level = "s"
+lto = true
