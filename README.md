@@ -15,6 +15,110 @@ Guest ABI: import `host.send_message(to_ptr, to_len, kind_ptr, kind_len, payload
 `alloc(len) -> ptr` and `handle_message(ptr, from_len, kind_len, payload_len) -> i32`, where the
 buffer at `ptr` holds `from ++ kind ++ payload`.
 
+## Live experiment dashboard
+
+The Docker dashboard runs a continuous ping/pong workload and shows live latency, exchange rate,
+host CPU and resident memory, guest linear memory, and per-module counters. It also lets you stop a
+run, keeps recent run records, and retains the latest 10,000 telemetry samples in a Docker volume.
+
+```sh
+docker compose up --build -d
+# Open http://localhost:8080
+docker compose logs -f dashboard
+docker compose down                 # keeps dashboard-data
+```
+
+The host port is explicitly published on `127.0.0.1:8080`; do not change it to a public interface
+unless you add appropriate authentication and network controls. Docker builds the host and guest
+Wasm artifacts in a builder stage. The named `dashboard-data` volume retains run history and
+telemetry across container restarts. To remove the saved data as well as the container, run
+`docker compose down -v`.
+
+To run outside Docker, build the guests and start the dashboard directly:
+
+```sh
+./scripts/build-wasm.sh
+cargo run --release -p host --bin dashboard
+```
+
+The dashboard defaults to `127.0.0.1:8080`, reads guests from the default Wasm target directory,
+and saves data under `dashboard-data/`. `DASHBOARD_BIND`, `WASM_DIR`, and `DATA_DIR` can override
+those defaults. The browser polls the local API once per second and plots up to 360 samples from
+the selected run; choose a sample interval between 250 and 10,000 ms to trade detail for lower
+sampling overhead.
+Host CPU and resident-memory readings use Linux `/proc`; those process metrics report zero when
+running directly on a non-Linux host.
+
+### Editable run parameters
+
+| Parameter | Valid range | Effect |
+|---|---:|---|
+| Payload size | 12-1024 bytes | Bytes sent in each ping/pong exchange |
+| Exchange interval | 10-5000 ms | Delay between workload exchanges |
+| Sample interval | 250-10,000 ms | Frequency of resource/throughput samples |
+| Auto-stop | 0-1440 minutes | `0` runs until Stop is pressed |
+| Guest memory cap | 1-1024 MiB | Wasmtime linear-memory limit per guest |
+| Table element cap | 1-100,000 | Maximum elements per Wasm table |
+| Epoch interval | 1-1000 ms | Preemption tick interval |
+| Guest call timeout | 10-60,000 ms | Maximum execution budget for a guest call |
+
+The host validates settings before creating the sandbox. Telemetry storage is bounded: the
+dashboard retains at most 10,000 samples, compacts the JSONL file after it
+exceeds 8 MiB, and keeps at most 100 run records.
+
+### Experiment and communication diagrams
+
+```mermaid
+flowchart LR
+    Browser["Browser dashboard<br/>controls + charts"] -->|"localhost HTTP"| API["Dashboard API"]
+    API --> Supervisor["Tokio supervisor"]
+    Supervisor --> Router["Bounded message router"]
+    Router --> Ping["ping.wasm<br/>own Wasmtime Store"]
+    Router --> Pong["pong.wasm<br/>own Wasmtime Store"]
+    Supervisor --> Sandbox["Wasmtime sandbox<br/>memory/table limits + epoch deadlines"]
+    API --> History[("Mounted volume<br/>run history + telemetry")]
+```
+
+An exchange starts in the host, runs three guest-to-guest ping/pong rounds, and returns a `done`
+message to the host. Each guest has its own Wasmtime `Store`; messages pass through host-managed
+bounded inboxes.
+
+```mermaid
+sequenceDiagram
+    participant UI as Dashboard
+    participant H as Host / Router
+    participant A as ping.wasm
+    participant B as pong.wasm
+    UI->>H: Start(config)
+    H->>A: start(payload)
+    loop 3 rounds
+        A->>B: ping(payload)
+        B->>A: pong(transformed payload)
+    end
+    A->>H: done(result)
+    H-->>UI: live metrics and module counters
+    UI->>H: Stop
+    H->>A: graceful stop
+    H->>B: graceful stop
+```
+
+### Wasm security model and limits
+
+WebAssembly provides a constrained execution format, not a blanket security guarantee. This host
+creates a separate Wasmtime `Store` for each guest, limits guest linear memory and tables, and uses
+epoch deadlines to interrupt guest calls that exceed their configured budget. The linker currently
+exposes only the `host.send_message` import; it does not link WASI filesystem or network APIs.
+Modules communicate only through messages routed by the host.
+
+These controls reduce the impact of guest bugs or untrusted guest code, but they do not make a
+guest equivalent to a separate operating-system process. Guests still execute inside the host
+process; host/runtime vulnerabilities, implementation bugs, resource pressure, and side channels
+remain possible. The configurable memory/table/time limits are not a complete CPU, memory, or
+system-resource quota. Docker adds another isolation layer but shares the host kernel. Keep the
+dashboard local, use trusted Wasmtime/Rust dependencies, avoid mounting sensitive host paths, and
+use OS/container resource controls when running untrusted modules. The dashboard does not accept
+uploaded Wasm modules.
+
 ## Experiment report
 
 `report/report.html` is a self-contained, mobile-friendly interactive report (latency histograms /

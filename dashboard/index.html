@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wasm Host Experiment Dashboard</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1220;
+      --panel: #121d30;
+      --panel-soft: #17243a;
+      --border: #263650;
+      --text: #e7eefb;
+      --muted: #9fb0ca;
+      --accent: #6ea8fe;
+      --green: #39d6a0;
+      --red: #ff7185;
+      --yellow: #f7c96b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(ellipse at 10% 0%, #14294b 0, var(--bg) 42rem);
+      color: var(--text);
+      font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { width: min(1280px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 56px; }
+    header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 24px; }
+    h1 { margin: 0 0 6px; font-size: clamp(1.6rem, 3vw, 2.25rem); letter-spacing: -.03em; }
+    h2 { margin: 0 0 14px; font-size: 1.05rem; }
+    p { margin: 0; color: var(--muted); }
+    .eyebrow { color: var(--accent); font-size: .75rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    .status { display: inline-flex; align-items: center; gap: 8px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 999px; background: #101a2b; color: var(--muted); white-space: nowrap; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #7d8ba1; }
+    .status.running .dot { background: var(--green); box-shadow: 0 0 12px #39d6a077; }
+    .status.stopping .dot { background: var(--yellow); }
+    .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+    .panel { min-width: 0; padding: 18px; border: 1px solid var(--border); border-radius: 14px; background: linear-gradient(145deg, #16233a, var(--panel) 70%); box-shadow: 0 14px 36px #00000018; }
+    .settings { grid-column: span 4; }
+    .overview { grid-column: span 8; }
+    .chart-panel { grid-column: span 6; }
+    .wide { grid-column: span 12; }
+    .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: .8rem; }
+    input {
+      width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px;
+      background: #0d1728; color: var(--text); font: inherit; outline: none;
+    }
+    input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #6ea8fe22; }
+    .hint { margin: 12px 0 14px; font-size: .76rem; }
+    .actions { display: flex; gap: 10px; }
+    button { border: 0; border-radius: 8px; padding: 10px 14px; color: #071426; background: var(--accent); font: inherit; font-weight: 700; cursor: pointer; }
+    button.stop { color: #260a12; background: var(--red); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .message { min-height: 1.4em; margin-top: 10px; color: var(--yellow); font-size: .82rem; }
+    .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    .metric { padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: #0c1728aa; }
+    .metric .label { color: var(--muted); font-size: .75rem; }
+    .metric .value { margin-top: 3px; font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .metric .unit { color: var(--muted); font-size: .78rem; font-weight: 400; }
+    .run-meta { display: flex; flex-wrap: wrap; gap: 14px; margin: 14px 0 0; color: var(--muted); font-size: .8rem; }
+    .chart-wrap { height: 210px; }
+    canvas { width: 100%; height: 100%; }
+    .flow { width: 100%; min-height: 210px; display: block; }
+    .flow text { fill: var(--text); font: 13px system-ui, sans-serif; }
+    .flow .sub { fill: var(--muted); font-size: 10px; }
+    .flow .node { fill: #172b49; stroke: #476997; stroke-width: 1.4; }
+    .flow .host { fill: #183a42; stroke: #45b99b; }
+    .flow .arrow { fill: none; stroke: #79b5ff; stroke-width: 2; marker-end: url(#arrow); }
+    .flow .label { fill: #a9c8ef; font-size: 10px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: .82rem; }
+    th, td { padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    td { font-variant-numeric: tabular-nums; }
+    .empty { color: var(--muted); font-size: .86rem; }
+    .notice { margin-top: 16px; padding: 12px 14px; border-left: 3px solid var(--yellow); border-radius: 5px; background: #2a2519; color: #e7d8b5; font-size: .82rem; }
+    @media (max-width: 900px) { .settings, .overview { grid-column: span 12; } }
+    @media (max-width: 640px) {
+      main { width: min(100% - 20px, 1280px); padding-top: 20px; }
+      header { flex-direction: column; }
+      .chart-panel { grid-column: span 12; }
+      .cards { grid-template-columns: repeat(2, 1fr); }
+      .fields { gap: 10px; }
+      .panel { padding: 15px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <div class="eyebrow">Wasmtime | Tokio | isolated guest stores</div>
+      <h1>Experiment control room</h1>
+      <p>Run a sustained ping/pong workload and watch host and guest metrics update live.</p>
+    </div>
+    <div class="status" id="status"><span class="dot"></span><span id="statusText">Idle</span></div>
+  </header>
+
+  <div class="grid">
+    <section class="panel settings">
+      <h2>Run configuration</h2>
+      <form id="config">
+        <div class="fields">
+          <label>Payload (bytes)<input name="payload_bytes" type="number" min="12" max="1024" value="256" required></label>
+          <label>Exchange interval (ms)<input name="exchange_interval_ms" type="number" min="10" max="5000" value="100" required></label>
+          <label>Sample interval (ms)<input name="sample_interval_ms" type="number" min="250" max="10000" value="1000" required></label>
+          <label>Auto-stop (minutes)<input name="auto_stop_minutes" type="number" min="0" max="1440" value="0" required></label>
+          <label>Guest memory cap (MiB)<input name="memory_mib" type="number" min="1" max="1024" value="64" required></label>
+          <label>Table element cap<input name="max_table_elements" type="number" min="1" max="100000" value="10000" required></label>
+          <label>Epoch interval (ms)<input name="epoch_interval_ms" type="number" min="1" max="1000" value="10" required></label>
+          <label>Guest call timeout (ms)<input name="call_timeout_ms" type="number" min="10" max="60000" value="5000" required></label>
+        </div>
+        <p class="hint">Set auto-stop to 0 to keep running until you press Stop. All values are checked by the host.</p>
+        <div class="actions">
+          <button id="start" type="submit">Start experiment</button>
+          <button id="stop" class="stop" type="button" disabled>Stop</button>
+        </div>
+        <div class="message" id="message" role="status" aria-live="polite"></div>
+      </form>
+    </section>
+
+    <section class="panel overview">
+      <h2>Live overview</h2>
+      <div class="cards">
+        <div class="metric"><div class="label">Latest round trip</div><div class="value" id="latency">- <span class="unit">ms</span></div></div>
+        <div class="metric"><div class="label">Exchange rate</div><div class="value" id="rate">- <span class="unit">/s</span></div></div>
+        <div class="metric"><div class="label">Host resident memory</div><div class="value" id="rss">- <span class="unit">MiB</span></div></div>
+        <div class="metric"><div class="label">Completed exchanges</div><div class="value" id="total">0</div></div>
+      </div>
+      <div class="run-meta" id="runMeta"><span>No active run</span></div>
+      <div class="notice">Metrics describe this experiment process and its Wasm guests; they are not a security certification or a substitute for OS/container isolation.</div>
+    </section>
+
+    <section class="panel chart-panel"><h2>Round-trip latency</h2><div class="chart-wrap"><canvas id="latencyChart" aria-label="Round-trip latency chart"></canvas></div></section>
+    <section class="panel chart-panel"><h2>Exchange rate</h2><div class="chart-wrap"><canvas id="rateChart" aria-label="Exchange rate chart"></canvas></div></section>
+    <section class="panel chart-panel"><h2>Host resident memory</h2><div class="chart-wrap"><canvas id="rssChart" aria-label="Host memory chart"></canvas></div></section>
+    <section class="panel chart-panel"><h2>Guest linear memory</h2><div class="chart-wrap"><canvas id="guestChart" aria-label="Guest memory chart"></canvas></div></section>
+    <section class="panel chart-panel"><h2>Host CPU usage</h2><div class="chart-wrap"><canvas id="cpuChart" aria-label="Host CPU percentage chart"></canvas></div></section>
+
+    <section class="panel wide">
+      <h2>Communication flow</h2>
+      <svg class="flow" viewBox="0 0 900 220" role="img" aria-label="Host sends a start message to ping, ping and pong exchange three rounds, then ping returns the result to the host">
+        <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#79b5ff"></path></marker></defs>
+        <rect class="node host" x="30" y="83" width="145" height="62" rx="12"></rect>
+        <text x="102" y="108" text-anchor="middle">Host</text><text class="sub" x="102" y="128" text-anchor="middle">Dashboard / Router</text>
+        <rect class="node" x="285" y="83" width="145" height="62" rx="12"></rect>
+        <text x="357" y="108" text-anchor="middle">ping.wasm</text><text class="sub" x="357" y="128" text-anchor="middle">Guest A - own Store</text>
+        <rect class="node" x="540" y="83" width="145" height="62" rx="12"></rect>
+        <text x="612" y="108" text-anchor="middle">pong.wasm</text><text class="sub" x="612" y="128" text-anchor="middle">Guest B - own Store</text>
+        <path class="arrow" d="M175 98 C215 55, 245 55, 285 98"></path><text class="label" x="230" y="55" text-anchor="middle">start</text>
+        <path class="arrow" d="M430 98 C470 55, 500 55, 540 98"></path><text class="label" x="485" y="55" text-anchor="middle">ping (x3)</text>
+        <path class="arrow" d="M540 132 C500 176, 470 176, 430 132"></path><text class="label" x="485" y="193" text-anchor="middle">pong (x3)</text>
+        <path class="arrow" d="M285 132 C245 176, 215 176, 175 132"></path><text class="label" x="230" y="193" text-anchor="middle">done</text>
+        <text class="sub" x="785" y="105" text-anchor="middle">Every routed envelope</text><text class="sub" x="785" y="123" text-anchor="middle">passes through the host</text>
+        <path class="arrow" d="M685 113 L735 113"></path>
+      </svg>
+    </section>
+
+    <section class="panel wide">
+      <h2>Guest module status</h2>
+      <div class="table-wrap" id="modules"><p class="empty">Start an experiment to see module counters and memory.</p></div>
+    </section>
+    <section class="panel wide">
+      <h2>Recent runs</h2>
+      <div class="table-wrap" id="runs"><p class="empty">No saved runs yet.</p></div>
+    </section>
+  </div>
+</main>
+<script>
+  const form = document.querySelector("#config");
+  const startButton = document.querySelector("#start");
+  const stopButton = document.querySelector("#stop");
+  const message = document.querySelector("#message");
+  let loading = false;
+
+  const fmt = (n, digits = 2) => Number.isFinite(Number(n)) ? Number(n).toFixed(digits) : "-";
+  const time = ms => new Date(Number(ms)).toLocaleString();
+  const setMetric = (id, value, unit) => {
+    const target = document.getElementById(id);
+    target.replaceChildren(document.createTextNode(value));
+    if (unit) {
+      const suffix = document.createElement("span");
+      suffix.className = "unit";
+      suffix.textContent = ` ${unit}`;
+      target.append(suffix);
+    }
+  };
+  const makeCell = (row, value, tag = "td") => {
+    const cell = document.createElement(tag);
+    cell.textContent = value;
+    row.append(cell);
+    return cell;
+  };
+  const makeTable = (headers, rows) => {
+    const table = document.createElement("table");
+    const head = document.createElement("thead");
+    const heading = document.createElement("tr");
+    headers.forEach(value => makeCell(heading, value, "th"));
+    head.append(heading);
+    const body = document.createElement("tbody");
+    rows.forEach(values => {
+      const row = document.createElement("tr");
+      values.forEach(value => makeCell(row, value));
+      body.append(row);
+    });
+    table.append(head, body);
+    return table;
+  };
+
+  function drawChart(canvasId, samples, valueFor, color, unit) {
+    const canvas = document.getElementById(canvasId);
+    const box = canvas.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(box.width * ratio));
+    canvas.height = Math.max(1, Math.floor(box.height * ratio));
+    const ctx = canvas.getContext("2d");
+    ctx.scale(ratio, ratio);
+    const w = box.width, h = box.height, pad = { left: 40, right: 12, top: 12, bottom: 24 };
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = "11px system-ui";
+    ctx.fillStyle = "#9fb0ca";
+    ctx.strokeStyle = "#263650";
+    for (let i = 0; i <= 3; i++) {
+      const y = pad.top + (h - pad.top - pad.bottom) * i / 3;
+      ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(w - pad.right, y); ctx.stroke();
+    }
+    const values = samples.map(valueFor).filter(v => Number.isFinite(v));
+    if (!values.length) {
+      ctx.fillText("Waiting for samples...", pad.left, h / 2);
+      return;
+    }
+    const max = Math.max(...values, 0.001) * 1.1;
+    for (let i = 0; i <= 3; i++) {
+      const value = max * (3 - i) / 3;
+      const y = pad.top + (h - pad.top - pad.bottom) * i / 3;
+      ctx.fillText(`${value.toFixed(value < 10 ? 1 : 0)} ${unit}`, 2, y + 4);
+    }
+    const chartW = w - pad.left - pad.right, chartH = h - pad.top - pad.bottom;
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    values.forEach((value, i) => {
+      const x = pad.left + chartW * (values.length === 1 ? 1 : i / (values.length - 1));
+      const y = pad.top + chartH * (1 - value / max);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = "#9fb0ca";
+    ctx.fillText("older", pad.left, h - 4);
+    ctx.textAlign = "right";
+    ctx.fillText("now", w - pad.right, h - 4);
+    ctx.textAlign = "left";
+  }
+
+  function renderModules(samples) {
+    const latest = samples.at(-1);
+    const target = document.querySelector("#modules");
+    if (!latest || !latest.modules.length) {
+      target.replaceChildren(Object.assign(document.createElement("p"), { className: "empty", textContent: "Waiting for module metrics..." }));
+      return;
+    }
+    target.replaceChildren(makeTable(
+      ["Module", "State", "Received", "Sent", "Busy (ms)", "Current memory (MiB)", "Peak memory (MiB)"],
+      latest.modules.map(module => [
+        module.id, module.state, module.messages_received, module.messages_sent,
+        fmt(module.busy_micros / 1000), fmt(module.memory_bytes / 1048576), fmt(module.peak_memory_bytes / 1048576)
+      ])
+    ));
+  }
+
+  function renderRuns(runs) {
+    const target = document.querySelector("#runs");
+    if (!runs.length) {
+      target.replaceChildren(Object.assign(document.createElement("p"), { className: "empty", textContent: "No saved runs yet." }));
+      return;
+    }
+    target.replaceChildren(makeTable(
+      ["Run", "Started", "Status", "Payload", "Exchange interval", "Memory cap", "Result"],
+      runs.slice(0, 20).map(run => [
+        run.id, time(run.started_at_ms), run.status, `${run.config.payload_bytes} B`,
+        `${run.config.exchange_interval_ms} ms`, `${run.config.memory_mib} MiB`, run.error || "-"
+      ])
+    ));
+  }
+
+  async function refresh() {
+    if (loading) return;
+    loading = true;
+    try {
+      const response = await fetch("/api/state", { cache: "no-store" });
+      if (!response.ok) throw new Error(`Dashboard API returned ${response.status}`);
+      const state = await response.json();
+      const current = state.current_run;
+      const active = current && ["running", "stopping"].includes(current.status);
+      const displayRun = current || state.recent_runs[0];
+      const status = document.querySelector("#status");
+      status.className = `status ${active ? current.status : ""}`;
+      document.querySelector("#statusText").textContent = current ? current.status : (displayRun?.status || "Idle");
+      startButton.disabled = !!active;
+      stopButton.disabled = !current || current.status !== "running";
+
+      const samples = displayRun ? state.samples.filter(sample => sample.run_id === displayRun.id).slice(-360) : [];
+      const latest = samples.at(-1);
+      setMetric("latency", latest?.latest_latency_us == null ? "-" : fmt(latest.latest_latency_us / 1000), "ms");
+      setMetric("rate", latest ? fmt(latest.exchanges_per_second) : "-", "/s");
+      setMetric("rss", latest ? fmt(latest.rss_kb / 1024) : "-", "MiB");
+      setMetric("total", latest ? latest.exchanges_total.toLocaleString() : "0", "");
+      document.querySelector("#runMeta").textContent = displayRun
+        ? `Run ${displayRun.id} | started ${time(displayRun.started_at_ms)} | payload ${displayRun.config.payload_bytes} B | sampling every ${displayRun.config.sample_interval_ms} ms`
+        : "No active run";
+      if (current?.error) message.textContent = current.error;
+
+      drawChart("latencyChart", samples, sample => (sample.latest_latency_us ?? NaN) / 1000, "#6ea8fe", "ms");
+      drawChart("rateChart", samples, sample => sample.exchanges_per_second, "#39d6a0", "/s");
+      drawChart("rssChart", samples, sample => sample.rss_kb / 1024, "#f7c96b", "MiB");
+      drawChart("guestChart", samples, sample => sample.modules.reduce((sum, module) => sum + module.memory_bytes, 0) / 1048576, "#d18bff", "MiB");
+      drawChart("cpuChart", samples, sample => sample.cpu_percent, "#ff8c70", "%");
+      renderModules(samples);
+      renderRuns(state.recent_runs);
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      loading = false;
+    }
+  }
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    message.textContent = "";
+    const config = Object.fromEntries(new FormData(form).entries());
+    for (const key of Object.keys(config)) config[key] = Number(config[key]);
+    try {
+      const response = await fetch("/api/start", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(config)
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Start failed (${response.status})`);
+      message.textContent = "Experiment started.";
+      await refresh();
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  });
+
+  stopButton.addEventListener("click", async () => {
+    message.textContent = "";
+    try {
+      const response = await fetch("/api/stop", { method: "POST" });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Stop failed (${response.status})`);
+      message.textContent = "Stopping experiment...";
+      await refresh();
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  });
+
+  refresh();
+  setInterval(refresh, 1000);
+  window.addEventListener("resize", refresh);
+</script>
+</body>
+</html>
