@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
@@ -17,6 +18,52 @@ const TRACE_LIMIT: usize = 4096;
 const TRACE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 static MESSAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Metadata only; an enqueue is not an acknowledgement of guest processing.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingObservation {
+    pub message_id: String,
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub payload_bytes: usize,
+    pub timestamp_ms: u128,
+    pub stage: &'static str,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RoutingTotals {
+    pub accepted: u64,
+    pub delivered: u64,
+    pub failed: u64,
+    pub dropped: u64,
+}
+
+#[derive(Default)]
+pub struct RoutingCounters {
+    accepted: AtomicU64,
+    delivered: AtomicU64,
+    failed: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl RoutingCounters {
+    pub fn snapshot(&self) -> RoutingTotals {
+        RoutingTotals {
+            accepted: self.accepted.load(Ordering::Relaxed),
+            delivered: self.delivered.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Observer {
+    sender: mpsc::Sender<RoutingObservation>,
+    counters: Arc<RoutingCounters>,
+}
 
 /// A routed message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +116,71 @@ struct Trace {
 pub struct Router {
     endpoints: Arc<RwLock<HashMap<String, mpsc::Sender<Envelope>>>>,
     trace: Arc<Mutex<Trace>>,
+    observer: Arc<RwLock<Option<Observer>>>,
 }
 
 impl Router {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Installs a bounded best-effort observer, independently of payload tracing.
+    pub fn observe(
+        &self,
+        capacity: usize,
+    ) -> (mpsc::Receiver<RoutingObservation>, Arc<RoutingCounters>) {
+        let (sender, receiver) = mpsc::channel(capacity.max(1));
+        let counters = Arc::new(RoutingCounters::default());
+        *self.observer.write().unwrap() = Some(Observer {
+            sender,
+            counters: counters.clone(),
+        });
+        (receiver, counters)
+    }
+
+    pub fn stop_observing(&self) {
+        self.observer.write().unwrap().take();
+    }
+
+    fn observation(&self, envelope: &Envelope) -> Option<(Observer, RoutingObservation)> {
+        let observer = self.observer.read().unwrap().clone()?;
+        Some((
+            observer,
+            RoutingObservation {
+                message_id: envelope.message_id.clone(),
+                from: envelope.from.clone(),
+                to: envelope.to.clone(),
+                kind: envelope.kind.clone(),
+                payload_bytes: envelope.payload.len(),
+                timestamp_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                stage: "",
+                error: None,
+            },
+        ))
+    }
+
+    fn emit(
+        observation: Option<(Observer, RoutingObservation)>,
+        stage: &'static str,
+        error: Option<&RouterError>,
+    ) {
+        let Some((observer, mut observation)) = observation else {
+            return;
+        };
+        observation.stage = if error.is_some() { "failed" } else { stage };
+        observation.error = error.map(ToString::to_string);
+        let counter = match observation.stage {
+            "accepted" => &observer.counters.accepted,
+            "delivered" => &observer.counters.delivered,
+            _ => &observer.counters.failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if observer.sender.try_send(observation).is_err() {
+            observer.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Enables or disables in-memory message tracing. Tracing is disabled by default.
@@ -121,9 +228,12 @@ impl Router {
 
     /// Non-blocking delivery; never panics and never waits on a full inbox.
     pub fn route(&self, envelope: Envelope) -> Result<(), RouterError> {
+        let observation = self.observation(&envelope);
         let sender = self.endpoints.read().unwrap().get(&envelope.to).cloned();
         let Some(sender) = sender else {
-            return Err(RouterError::UnknownRecipient(envelope.to));
+            let error = RouterError::UnknownRecipient(envelope.to);
+            Self::emit(observation, "delivered", Some(&error));
+            return Err(error);
         };
         let to = envelope.to.clone();
         let from = envelope.from.clone();
@@ -134,7 +244,7 @@ impl Router {
             (trace.enabled && envelope_retained_bytes(&envelope) <= TRACE_MAX_BYTES)
                 .then(|| envelope.clone())
         };
-        match sender.try_send(envelope) {
+        let result = match sender.try_send(envelope) {
             Ok(()) => {
                 log!(
                     "[ROUTER] {} -> {} kind={} bytes={}",
@@ -150,7 +260,9 @@ impl Router {
             }
             Err(TrySendError::Full(_)) => Err(RouterError::ChannelFull(to)),
             Err(TrySendError::Closed(_)) => Err(RouterError::ChannelClosed(to)),
-        }
+        };
+        Self::emit(observation, "delivered", result.as_ref().err());
+        result
     }
 
     /// Sends a guest-originated message to the host bus for forwarding.
@@ -159,17 +271,21 @@ impl Router {
             return self.route(envelope);
         }
 
+        let observation = self.observation(&envelope);
         let endpoints = self.endpoints.read().unwrap();
         if !endpoints.contains_key(&envelope.to) {
-            return Err(RouterError::UnknownRecipient(envelope.to));
+            let error = RouterError::UnknownRecipient(envelope.to);
+            Self::emit(observation, "accepted", Some(&error));
+            return Err(error);
         }
-        let sender = endpoints
-            .get(HOST_BUS_ID)
-            .cloned()
-            .ok_or_else(|| RouterError::UnknownRecipient(HOST_BUS_ID.to_string()))?;
+        let Some(sender) = endpoints.get(HOST_BUS_ID).cloned() else {
+            let error = RouterError::UnknownRecipient(HOST_BUS_ID.to_string());
+            Self::emit(observation, "accepted", Some(&error));
+            return Err(error);
+        };
         drop(endpoints);
         let target = envelope.to.clone();
-        match sender.try_send(envelope) {
+        let result = match sender.try_send(envelope) {
             Ok(()) => {
                 log!("[BUS] guest event accepted for host forwarding to {target}");
                 Ok(())
@@ -178,7 +294,9 @@ impl Router {
             Err(TrySendError::Closed(_)) => {
                 Err(RouterError::ChannelClosed(HOST_BUS_ID.to_string()))
             }
-        }
+        };
+        Self::emit(observation, "accepted", result.as_ref().err());
+        result
     }
 
     /// Recent successfully routed envelopes; empty while tracing is disabled.
@@ -229,6 +347,94 @@ fn envelope_retained_bytes(envelope: &Envelope) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn observes_bus_acceptance_delivery_and_failure_without_payload_trace() {
+        let router = Router::new();
+        let (mut observations, counters) = router.observe(8);
+        let mut bus = router.register(HOST_BUS_ID, 1).unwrap();
+        let mut destination = router.register("b", 1).unwrap();
+        let message = Envelope::new("a", "b", "signal", vec![1; 64]);
+        let id = message.message_id.clone();
+        router.route_guest(message).unwrap();
+        let accepted = observations.recv().await.unwrap();
+        assert_eq!(accepted.stage, "accepted");
+        assert_eq!(accepted.payload_bytes, 64);
+        router.route(bus.recv().await.unwrap()).unwrap();
+        let delivered = observations.recv().await.unwrap();
+        assert_eq!(delivered.message_id, id);
+        assert_eq!(delivered.stage, "delivered");
+        assert_eq!(destination.recv().await.unwrap().payload.len(), 64);
+        assert!(router
+            .route(Envelope::new("a", "missing", "signal", vec![]))
+            .is_err());
+        let failure = observations.recv().await.unwrap();
+        assert_eq!(failure.stage, "failed");
+        assert!(failure.error.unwrap().contains("unknown recipient"));
+        let totals = counters.snapshot();
+        assert_eq!(
+            (
+                totals.accepted,
+                totals.delivered,
+                totals.failed,
+                totals.dropped
+            ),
+            (1, 1, 1, 0)
+        );
+        assert!(router.trace().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observer_overflow_never_blocks_or_changes_delivery() {
+        let router = Router::new();
+        let (_observations, counters) = router.observe(1);
+        let mut inbox = router.register("b", 1).unwrap();
+        for _ in 0..100 {
+            router
+                .route(Envelope::new("a", "b", "signal", vec![]))
+                .unwrap();
+            inbox.recv().await.unwrap();
+        }
+        let totals = counters.snapshot();
+        assert_eq!((totals.delivered, totals.dropped), (100, 99));
+        router.stop_observing();
+        router
+            .route(Envelope::new("a", "b", "signal", vec![]))
+            .unwrap();
+        assert_eq!(counters.snapshot().delivered, 100);
+    }
+
+    #[tokio::test]
+    async fn observes_full_and_closed_inboxes_as_failures() {
+        let router = Router::new();
+        let (mut observations, _) = router.observe(4);
+        let inbox = router.register("b", 1).unwrap();
+        router
+            .route(Envelope::new("a", "b", "signal", vec![]))
+            .unwrap();
+        assert!(router
+            .route(Envelope::new("a", "b", "signal", vec![]))
+            .is_err());
+        drop(inbox);
+        assert!(router
+            .route(Envelope::new("a", "b", "signal", vec![]))
+            .is_err());
+        assert_eq!(observations.recv().await.unwrap().stage, "delivered");
+        assert!(observations
+            .recv()
+            .await
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("full"));
+        assert!(observations
+            .recv()
+            .await
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("closed"));
+    }
 
     #[tokio::test]
     async fn routes_between_two_endpoints() {

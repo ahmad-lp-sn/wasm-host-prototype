@@ -18,7 +18,8 @@ buffer at `ptr` holds `from ++ kind ++ payload`.
 
 ## Live experiment dashboard
 
-The Docker dashboard runs a continuous signal-ring workload and shows live batch latency, completed
+The React/TypeScript dashboard uses a WebSocket data stream (no periodic HTTP polling) to follow a
+continuous signal-ring workload and shows live batch latency, completed
 signal trips, host CPU and resident memory, guest linear memory, and per-module counters. It lets
 you configure 2–16 identical signal modules, kill/recover an individual module, stop a run, and
 keeps recent run records and up to 10,000 telemetry samples in a Docker volume.
@@ -40,16 +41,51 @@ To run outside Docker, build the guests and start the dashboard directly:
 
 ```sh
 ./scripts/build-wasm.sh
+cd dashboard && npm ci && npm run build && cd ..
 cargo run --release -p host --bin dashboard
 ```
 
 The dashboard defaults to `127.0.0.1:8080`, reads guests from the default Wasm target directory,
 and saves data under `dashboard-data/`. `DASHBOARD_BIND`, `WASM_DIR`, and `DATA_DIR` can override
-those defaults. The browser polls the local API once per second and plots up to 360 samples from
-the selected run; choose a sample interval between 250 and 10,000 ms to trade detail for lower
-sampling overhead.
+those defaults. `DASHBOARD_ASSET_DIR` overrides the frontend asset directory (`dashboard/dist`).
+Built frontend assets are required; dependencies are bundled locally rather than fetched from a CDN.
+For frontend development, run the Rust dashboard and `cd dashboard && npm run dev`; Vite proxies
+the HTTP API and WebSocket stream to the local Rust server.
+
+The browser receives `/api/ws` snapshots, telemetry samples, run changes, completed-batch
+measurements, and bounded routing-metadata frames. HTTP remains available for commands, retained
+history queries, and exports. Connections reconnect with backoff and resynchronize after stream
+gaps. WebSocket upgrades require a matching browser Origin, and the server limits concurrent
+connections and disconnects stalled clients. Choose a sample interval between 50 and 10,000 ms
+(default 1,000 ms) to trade detail for lower overhead. Sampling runs independently of exchanges and
+recovery; the requested interval is not a hard-real-time guarantee. Live views retain up to 2,000
+samples, while history queries expose up to 10,000 retained samples within the existing byte budgets.
 Host CPU and resident-memory readings use Linux `/proc`; those process metrics report zero when
 running directly on a non-Linux host.
+
+The dashboard includes interactive ECharts metrics and a zoomable React Flow communication graph.
+Live traffic shows actual routing observations as **module -> host bus -> destination**, not direct
+guest-to-guest delivery. Bus acceptance and destination enqueue are distinct stages; enqueue is not
+proof that guest code processed the message. Animation is deliberately slowed for readability.
+The separately labeled demo mode explains configuration, starts, forwarding, completion, health
+checks, and recovery without claiming its synthetic events are real telemetry.
+
+Routing observations contain metadata only and do not enable payload tracing. The observer retains
+at most 1,024 queued events, sends at most 128 observations per 50 ms frame, and reports overflow.
+Routing totals remain available even when individual observations are dropped. Browser inspection
+and animation are bounded too; loss/suppression indicators make high-volume limits visible.
+Completed-batch percentiles use the most recent 2,048 actual batch measurements, not repeated
+copies of the latest latency. This is batch latency, not individual-hop latency; guest busy time is
+wall time spent in guest calls, not a per-guest CPU measurement.
+
+Select retained runs to inspect or compare elapsed-time charts and export JSON/CSV. JSON includes
+configuration and retained samples; CSV contains timestamped host and per-module telemetry with
+units in column names. Historical files do not retain individual traffic events; older records do
+not contain newly introduced latency windows or routing totals. Retention may leave gaps or remove
+all samples for an older run, and historical views must not be interpreted as full traffic replay.
+
+Frontend checks: `cd dashboard && npm run typecheck && npm test && npm run build`.
+Dashboard and router checks: `cargo test -p host --bin dashboard --lib`.
 
 ### Editable run parameters
 
@@ -60,7 +96,7 @@ running directly on a non-Linux host.
 | Payload format | Plain bytes or JSON | JSON mode sends an exact-size `{"data":"..."}` payload |
 | Trips per module | 1-1000 (default 3) | Each module originates one signal per trip; each signal visits every other module once and returns to its origin |
 | Exchange interval | 10-5000 ms | Delay between workload exchanges |
-| Sample interval | 250-10,000 ms | Frequency of resource/throughput samples |
+| Sample interval | 50-10,000 ms (default 1,000) | Requested frequency of independently collected resource/throughput samples |
 | Auto-stop | 0-1440 minutes | `0` runs until Stop is pressed |
 | Guest memory cap | 1-1024 MiB | Wasmtime linear-memory limit per guest |
 | Table element cap | 1-100,000 | Maximum elements per Wasm table |
@@ -97,7 +133,8 @@ parsing or compression.
 
 ```mermaid
 flowchart LR
-    Browser["Browser dashboard<br/>controls + charts + kill actions"] -->|"localhost HTTP"| API["Dashboard API"]
+    Browser["React dashboard<br/>controls + charts + animated flow"] -->|"localhost HTTP commands"| API["Dashboard API"]
+    API -->|"WebSocket telemetry + routing metadata"| Browser
     API --> Supervisor["Tokio supervisor"]
     Supervisor --> Bus["Bounded host event bus"]
     Bus -->|"forwards each signal hop"| Ring["2–16 signal.wasm instances<br/>one isolated Store each"]

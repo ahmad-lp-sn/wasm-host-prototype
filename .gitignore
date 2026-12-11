@@ -1,2 +1,6 @@
 /target
 *.log
+/dashboard/node_modules/
+/dashboard/dist/
+/dashboard/coverage/
+/dashboard-data/

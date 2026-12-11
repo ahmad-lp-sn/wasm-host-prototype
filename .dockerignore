@@ -4,3 +4,7 @@ target
 dashboard-data
 benchmark-output
 report
+dashboard/node_modules
+dashboard/dist
+dashboard/coverage
+*.log

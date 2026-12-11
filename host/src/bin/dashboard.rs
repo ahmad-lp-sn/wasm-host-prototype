@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{ensure, Context, Result};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use host::router::{Envelope, HOST_ID};
@@ -20,7 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, Mutex};
 use wasmtime::Module;
 
-const PAGE: &str = include_str!("../../../dashboard/index.html");
+#[path = "dashboard_support/mod.rs"]
+mod dashboard_support;
+use dashboard_support::{BatchWindow, StreamHub};
 const MAX_SAMPLES: usize = 10_000;
 const MAX_RUNS: usize = 100;
 const MAX_TELEMETRY_BYTES: u64 = 8 * 1024 * 1024;
@@ -118,8 +120,8 @@ impl RunConfig {
             "exchange_interval_ms must be between 10 and 5000"
         );
         ensure!(
-            (250..=10_000).contains(&self.sample_interval_ms),
-            "sample_interval_ms must be between 250 and 10000"
+            (50..=10_000).contains(&self.sample_interval_ms),
+            "sample_interval_ms must be between 50 and 10000"
         );
         ensure!(
             self.auto_stop_minutes <= 1440,
@@ -200,6 +202,10 @@ struct MetricSample {
     cpu_percent: f64,
     threads: u64,
     modules: Vec<ModuleMetric>,
+    #[serde(default)]
+    latency_window: Option<BatchWindow>,
+    #[serde(default)]
+    routing: Option<host::router::RoutingTotals>,
 }
 
 impl MetricSample {
@@ -280,6 +286,7 @@ struct AppState {
     current: Arc<Mutex<Option<RunRecord>>>,
     control: Arc<Mutex<Option<mpsc::Sender<RunCommand>>>>,
     history: Arc<Mutex<History>>,
+    stream: Arc<StreamHub>,
 }
 
 enum RunCommand {
@@ -298,6 +305,7 @@ struct DashboardSnapshot {
     current_run: Option<RunRecord>,
     recent_runs: Vec<RunRecord>,
     samples: Vec<MetricSample>,
+    sequence: u64,
 }
 
 impl IntoResponse for ApiError {
@@ -347,17 +355,35 @@ async fn main() -> Result<()> {
         current: Arc::new(Mutex::new(None)),
         control: Arc::new(Mutex::new(None)),
         history: Arc::new(Mutex::new(history)),
+        stream: Arc::new(StreamHub::new()),
     };
     if recovered_runs {
         persist_runs(&state.data_dir, &state.history).await?;
     }
 
+    let asset_dir = std::env::var_os("DASHBOARD_ASSET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("dashboard/dist"));
+    ensure!(
+        asset_dir.join("index.html").is_file(),
+        "dashboard assets missing at {}; run `cd dashboard && npm ci && npm run build` or set DASHBOARD_ASSET_DIR",
+        asset_dir.display()
+    );
     let app = Router::new()
-        .route("/", get(index))
         .route("/api/state", get(get_state))
+        .route("/api/ws", get(dashboard_support::websocket))
+        .route(
+            "/api/runs/{run_id}/samples",
+            get(dashboard_support::run_samples),
+        )
+        .route(
+            "/api/runs/{run_id}/export",
+            get(dashboard_support::export_run),
+        )
         .route("/api/start", post(start_run))
         .route("/api/stop", post(stop_run))
         .route("/api/guests/{module_id}/kill", post(kill_guest))
+        .fallback_service(tower_http::services::ServeDir::new(asset_dir))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -373,11 +399,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn index() -> Html<&'static str> {
-    Html(PAGE)
+async fn get_state(State(state): State<AppState>) -> Json<DashboardSnapshot> {
+    Json(dashboard_support::snapshot(&state).await)
 }
 
-async fn get_state(State(state): State<AppState>) -> Json<DashboardSnapshot> {
+async fn snapshot_data(state: &AppState, sequence: u64) -> DashboardSnapshot {
     let current_run = state.current.lock().await.clone();
     let history = state.history.lock().await;
     let displayed_run_id = current_run
@@ -393,15 +419,16 @@ async fn get_state(State(state): State<AppState>) -> Json<DashboardSnapshot> {
                 .map(|entry| &entry.sample)
                 .filter(|sample| sample.run_id == run_id)
                 .collect();
-            let start = samples.len().saturating_sub(360);
+            let start = samples.len().saturating_sub(2000);
             samples.into_iter().skip(start).cloned().collect()
         })
         .unwrap_or_default();
-    Json(DashboardSnapshot {
+    DashboardSnapshot {
         current_run,
         recent_runs: history.runs.iter().rev().cloned().collect(),
         samples,
-    })
+        sequence,
+    }
 }
 
 async fn start_run(
@@ -446,6 +473,9 @@ async fn start_run(
     *state.control.lock().await = Some(control_tx);
     *current = Some(record.clone());
     drop(current);
+    dashboard_support::publish_run(&state)
+        .await
+        .map_err(internal_api_error)?;
 
     let response_record = record.clone();
     let worker_state = state.clone();
@@ -473,6 +503,9 @@ async fn start_run(
             eprintln!("[DASHBOARD] could not persist run history: {error:#}");
         }
         drop(current);
+        if let Err(error) = dashboard_support::publish_run(&worker_state).await {
+            eprintln!("[DASHBOARD] could not publish final run state: {error:#}");
+        }
     });
 
     Ok(Json(response_record))
@@ -510,6 +543,9 @@ async fn stop_run(State(state): State<AppState>) -> Result<Json<RunRecord>, ApiE
         .await
         .map_err(internal_api_error)?;
     drop(current);
+    dashboard_support::publish_run(&state)
+        .await
+        .map_err(internal_api_error)?;
     Ok(Json(run))
 }
 
@@ -794,57 +830,41 @@ async fn run_workload(
         max_restarts: config.max_restarts_per_guest,
     };
     check_guest_health(&recovery, &mut restart_counts, &mut health_states).await?;
-    let (rss_kb, cpu_ms, threads) = process_stats();
-    record_sample(
-        &state.data_dir,
-        &state.history,
-        MetricSample {
-            run_id: run.id.clone(),
-            timestamp_ms: now_ms(),
-            latest_latency_us: None,
-            exchanges_total: 0,
-            trips_total: 0,
-            exchanges_per_second: 0.0,
-            rss_kb,
-            cpu_ms,
-            cpu_percent: 0.0,
-            threads,
-            modules: module_metrics(&supervisor, &health_states, &restart_counts),
-        },
-    )
-    .await?;
+    let work = Arc::new(Mutex::new(dashboard_support::WorkMetrics {
+        health: health_states.clone(),
+        restarts: restart_counts.clone(),
+        ..Default::default()
+    }));
+    let mut collector =
+        dashboard_support::collect(state.clone(), run.clone(), supervisor.clone(), work.clone());
     let mut exchange_timer =
         tokio::time::interval(Duration::from_millis(config.exchange_interval_ms));
     exchange_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut sample_timer = tokio::time::interval(Duration::from_millis(config.sample_interval_ms));
-    sample_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut health_timer =
         tokio::time::interval(Duration::from_secs(config.health_check_interval_secs));
     health_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     health_timer.tick().await;
-    sample_timer.tick().await;
     let started = Instant::now();
     let auto_stop = (config.auto_stop_minutes > 0)
         .then(|| started + Duration::from_secs(config.auto_stop_minutes * 60));
-    let mut exchanges_total = 0u64;
-    let mut trips_total = 0u64;
-    let mut previous_exchanges = 0u64;
-    let mut previous_sample = Instant::now();
-    let mut previous_cpu_ms = cpu_ms;
-    let mut latest_latency_us = None;
-    let stop_reason = 'run: loop {
+    let stop_reason = async { 'run: loop {
         tokio::select! {
+            result = collector.wait_failure() => {
+                break 'run result.and_then(|()| Err(anyhow::anyhow!("telemetry collector stopped unexpectedly")));
+            }
             command = commands.recv() => {
                 match command {
                     Some(RunCommand::Stop) => break 'run Ok(StopReason::Requested),
                     Some(RunCommand::Kill(module_id)) => {
                         health_states.insert(module_id.clone(), "recovering");
+                        dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
                         restart_guest(
                             &recovery,
                             &module_id,
                             &mut restart_counts,
                             &mut health_states,
                         ).await?;
+                        dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
                     }
                     None => break 'run Err(anyhow::anyhow!("run control channel closed")),
                 }
@@ -884,25 +904,37 @@ async fn run_workload(
                         result = &mut exchange_future => break result,
                     }
                 };
+                if let Ok(latency) = &result {
+                    let mut metrics = work.lock().await;
+                    metrics.latest_latency_us = Some(latency.as_micros());
+                    metrics.exchanges_total += 1;
+                    metrics.trips_total +=
+                        (module_ids.len() as u64).saturating_mul(config.round_trips as u64);
+                    if metrics.latencies.len() == 2048 {
+                        metrics.latencies.pop_front();
+                    }
+                    metrics.latencies.push_back(latency.as_micros());
+                    drop(metrics);
+                    state.stream.publish("batch", serde_json::json!({
+                        "run_id":run.id, "latency_us":latency.as_micros(), "timestamp_ms":now_ms()
+                    })).await?;
+                }
                 if stop_after_exchange {
                     break 'run Ok(StopReason::Requested);
                 }
                 if let Some(module_id) = pending_kill {
                     health_states.insert(module_id.clone(), "recovering");
+                    dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
                     restart_guest(
                         &recovery,
                         &module_id,
                         &mut restart_counts,
                         &mut health_states,
                     ).await?;
+                    dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
                 }
                 match result {
-                    Ok(latency) => {
-                        latest_latency_us = Some(latency.as_micros());
-                        exchanges_total += 1;
-                        trips_total +=
-                            (module_ids.len() as u64).saturating_mul(config.round_trips as u64);
-                    }
+                    Ok(_) => {}
                     Err(error) => {
                         eprintln!("[DASHBOARD] exchange failed; probing guests: {error:#}");
                         let recovered = check_guest_health(
@@ -910,6 +942,7 @@ async fn run_workload(
                             &mut restart_counts,
                             &mut health_states,
                         ).await?;
+                        dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
                         if !recovered {
                             break 'run Err(error);
                         }
@@ -922,33 +955,10 @@ async fn run_workload(
                     &mut restart_counts,
                     &mut health_states,
                 ).await?;
-            }
-            _ = sample_timer.tick() => {
-                let (rss_kb, cpu_ms, threads) = process_stats();
-                let modules = module_metrics(&supervisor, &health_states, &restart_counts);
-                let elapsed = previous_sample.elapsed().as_secs_f64().max(0.001);
-                let cpu_percent = cpu_ms.saturating_sub(previous_cpu_ms) as f64
-                    / (elapsed * 10.0);
-                let sample = MetricSample {
-                    run_id: run.id.clone(),
-                    timestamp_ms: now_ms(),
-                    latest_latency_us,
-                    exchanges_total,
-                    trips_total,
-                    exchanges_per_second: (exchanges_total - previous_exchanges) as f64 / elapsed,
-                    rss_kb,
-                    cpu_ms,
-                    cpu_percent,
-                    threads,
-                    modules,
-                };
-                previous_exchanges = exchanges_total;
-                previous_sample = Instant::now();
-                previous_cpu_ms = cpu_ms;
-                record_sample(&state.data_dir, &state.history, sample).await?;
+                dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
             }
         }
-    };
+    }}.await;
 
     for module in supervisor.list_modules() {
         if module.state == ModuleState::Running {
@@ -968,26 +978,8 @@ async fn run_workload(
         }
     }
     supervisor.shutdown().await;
-    let (rss_kb, cpu_ms, threads) = process_stats();
-    let elapsed = previous_sample.elapsed().as_secs_f64().max(0.001);
-    record_sample(
-        &state.data_dir,
-        &state.history,
-        MetricSample {
-            run_id: run.id.clone(),
-            timestamp_ms: now_ms(),
-            latest_latency_us,
-            exchanges_total,
-            trips_total,
-            exchanges_per_second: (exchanges_total - previous_exchanges) as f64 / elapsed,
-            rss_kb,
-            cpu_ms,
-            cpu_percent: cpu_ms.saturating_sub(previous_cpu_ms) as f64 / (elapsed * 10.0),
-            threads,
-            modules: module_metrics(&supervisor, &health_states, &restart_counts),
-        },
-    )
-    .await?;
+    dashboard_support::update_recovery(&work, &health_states, &restart_counts).await;
+    collector.finish().await?;
     let stop_reason = stop_reason?;
     Ok(stop_reason)
 }
@@ -1254,10 +1246,10 @@ fn process_stats() -> (u64, u64, u64) {
 mod tests {
     use super::*;
 
-    struct TestData(PathBuf);
+    pub(super) struct TestData(pub(super) PathBuf);
 
     impl TestData {
-        async fn new() -> Self {
+        pub(super) async fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "wasm-dashboard-telemetry-{}-{}",
                 std::process::id(),
@@ -1274,7 +1266,7 @@ mod tests {
         }
     }
 
-    fn telemetry_sample(timestamp_ms: u128, module_count: usize) -> MetricSample {
+    pub(super) fn telemetry_sample(timestamp_ms: u128, module_count: usize) -> MetricSample {
         MetricSample {
             run_id: "previous-run".into(),
             timestamp_ms,
@@ -1286,6 +1278,8 @@ mod tests {
             cpu_ms: 1000,
             cpu_percent: 1.0,
             threads: 8,
+            latency_window: None,
+            routing: None,
             modules: (1..=module_count)
                 .map(|index| ModuleMetric {
                     id: format!("signal-{index}"),
@@ -1541,6 +1535,20 @@ mod tests {
     #[test]
     fn default_run_config_is_valid() {
         RunConfig::default().validate().unwrap();
+        for interval in [50, 10_000] {
+            RunConfig {
+                sample_interval_ms: interval,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap();
+        }
+        assert!(RunConfig {
+            sample_interval_ms: 10_001,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -1557,7 +1565,7 @@ mod tests {
         config.payload_bytes = 1025;
         assert!(config.validate().is_err());
         config.payload_bytes = 256;
-        config.sample_interval_ms = 249;
+        config.sample_interval_ms = 49;
         assert!(config.validate().is_err());
         config.sample_interval_ms = 1000;
         config.round_trips = 0;
