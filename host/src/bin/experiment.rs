@@ -15,6 +15,8 @@ use host::supervisor::{ModuleSpec, Supervisor};
 
 const TEMPLATE: &str = include_str!("../../../report/template.html");
 const WAIT: Duration = Duration::from_secs(10);
+const THROUGHPUT_RUNS: usize = 4;
+const THROUGHPUT_WARMUP_EXCHANGES: usize = 100;
 
 struct Series {
     id: String,
@@ -81,6 +83,31 @@ async fn exchanges(sup: &Supervisor, n: usize, payload: &str) -> Result<Vec<u128
         out.push(exchange(sup, payload).await?.as_micros());
     }
     Ok(out)
+}
+
+async fn throughput_exchange(sup: &Supervisor, text: &str, bytes: usize) -> Result<Duration> {
+    let started = Instant::now();
+    sup.send_to_module(
+        "ping",
+        Envelope::new(HOST_ID, "ping", "start", text.as_bytes()),
+    )
+    .await?;
+    let done = sup
+        .recv_host(WAIT)
+        .await
+        .context("throughput run stalled")?;
+    let expected = format!("count=3;{}!!!", text.to_ascii_uppercase());
+    ensure!(
+        done.kind == "done" && done.payload == expected.as_bytes(),
+        "invalid reply during {bytes}-byte throughput run"
+    );
+    Ok(started.elapsed())
+}
+
+fn throughput_size_order(round: usize, size_count: usize) -> Vec<usize> {
+    (0..size_count)
+        .map(|offset| (offset + round) % size_count)
+        .collect()
 }
 
 fn parse_sizes(s: &str) -> Result<Vec<usize>> {
@@ -335,64 +362,85 @@ async fn main() -> Result<()> {
 
     phase("throughput by payload size");
     eprintln!("throughput");
-    for bytes in &sizes {
-        let text = "a".repeat(*bytes);
-        let before: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
-        let mut samples = Vec::with_capacity(throughput_exchanges);
-        let started = Instant::now();
-        for _ in 0..throughput_exchanges {
-            let exchange_started = Instant::now();
-            sup.send_to_module(
-                "ping",
-                Envelope::new(HOST_ID, "ping", "start", text.as_bytes()),
-            )
-            .await?;
-            let done = sup
-                .recv_host(WAIT)
-                .await
-                .context("throughput run stalled")?;
-            let expected = format!("count=3;{}!!!", text.to_ascii_uppercase());
-            ensure!(
-                done.kind == "done" && done.payload == expected.as_bytes(),
-                "invalid reply during {bytes}-byte throughput run"
-            );
-            samples.push(exchange_started.elapsed().as_micros());
+    let payloads: Vec<(usize, String)> = sizes
+        .iter()
+        .map(|bytes| (*bytes, "a".repeat(*bytes)))
+        .collect();
+    let warmup_exchanges = THROUGHPUT_WARMUP_EXCHANGES.min(throughput_exchanges);
+    for (bytes, text) in &payloads {
+        for _ in 0..warmup_exchanges {
+            throughput_exchange(&sup, text, *bytes).await?;
         }
-        let secs = started.elapsed().as_secs_f64();
-        let after_count: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
-        let delivered = after_count - before;
-        ensure!(
-            delivered == (throughput_exchanges * 7) as u64,
-            "expected {} module deliveries for {bytes}-byte run, observed {delivered}",
-            throughput_exchanges * 7
-        );
+    }
+
+    let mut samples: Vec<Vec<u128>> = (0..sizes.len())
+        .map(|_| Vec::with_capacity(throughput_exchanges * THROUGHPUT_RUNS))
+        .collect();
+    let mut run_seconds: Vec<Vec<f64>> = (0..sizes.len())
+        .map(|_| Vec::with_capacity(THROUGHPUT_RUNS))
+        .collect();
+    for round in 0..THROUGHPUT_RUNS {
+        for size_index in throughput_size_order(round, sizes.len()) {
+            let (bytes, text) = &payloads[size_index];
+            let before: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
+            let started = Instant::now();
+            for _ in 0..throughput_exchanges {
+                samples[size_index]
+                    .push(throughput_exchange(&sup, text, *bytes).await?.as_micros());
+            }
+            run_seconds[size_index].push(started.elapsed().as_secs_f64());
+            let after_count: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
+            let delivered = after_count - before;
+            ensure!(
+                delivered == (throughput_exchanges * 7) as u64,
+                "expected {} module deliveries for {bytes}-byte run, observed {delivered}",
+                throughput_exchanges * 7
+            );
+        }
+    }
+
+    for (size_index, bytes) in sizes.iter().enumerate() {
+        let total_seconds: f64 = run_seconds[size_index].iter().sum();
+        let total_exchanges = (throughput_exchanges * THROUGHPUT_RUNS) as f64;
+        let mut run_rates: Vec<f64> = run_seconds[size_index]
+            .iter()
+            .map(|secs| throughput_exchanges as f64 / secs)
+            .collect();
+        run_rates.sort_by(f64::total_cmp);
+        let delivered = (throughput_exchanges * THROUGHPUT_RUNS * 7) as f64;
         let suffix = format!("({bytes} B)");
         scalars.push((
             format!("Exchanges / second {suffix}"),
-            throughput_exchanges as f64 / secs,
+            total_exchanges / total_seconds,
+            "ex/s",
+        ));
+        scalars.push((
+            format!("Exchanges / second (slowest run) {suffix}"),
+            run_rates[0],
+            "ex/s",
+        ));
+        scalars.push((
+            format!("Exchanges / second (fastest run) {suffix}"),
+            run_rates[THROUGHPUT_RUNS - 1],
             "ex/s",
         ));
         scalars.push((
             format!("Module deliveries / second {suffix}"),
-            delivered as f64 / secs,
+            delivered / total_seconds,
             "msg/s",
         ));
         scalars.push((
             format!("Throughput run duration {suffix}"),
-            secs * 1000.0,
+            total_seconds * 1000.0,
             "ms",
         ));
-        scalars.push((
-            format!("Module deliveries {suffix}"),
-            delivered as f64,
-            "msgs",
-        ));
+        scalars.push((format!("Module deliveries {suffix}"), delivered, "msgs"));
         series.push(Series {
             id: format!("throughput_{bytes}"),
             group: "throughput",
             title: format!("Throughput samples ({bytes} B)"),
-            description: "Individual sequential ping-pong round-trip latency samples collected during the throughput run.",
-            samples_us: samples,
+            description: "Individual sequential ping-pong exchange latency samples across four timed runs; each run is warmed up first. The displayed exchange rate is the combined exchanges divided by combined timed duration.",
+            samples_us: std::mem::take(&mut samples[size_index]),
             size_bytes: Some(*bytes),
         });
     }
@@ -427,7 +475,7 @@ async fn main() -> Result<()> {
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     write!(
         json,
-        "{{\"meta\":{{\"generated_unix\":{generated},\"os\":{},\"arch\":{},\"cpus\":{cpus},\"epoch_ms\":{epoch_ms},\"iterations\":{iterations},\"throughput_exchanges\":{throughput_exchanges},\"message_sizes\":[{}]}},\"series\":[",
+        "{{\"meta\":{{\"generated_unix\":{generated},\"os\":{},\"arch\":{},\"cpus\":{cpus},\"epoch_ms\":{epoch_ms},\"iterations\":{iterations},\"throughput_exchanges\":{throughput_exchanges},\"throughput_runs\":{THROUGHPUT_RUNS},\"throughput_warmup_exchanges_per_size\":{warmup_exchanges},\"message_sizes\":[{}]}},\"series\":[",
         json_str(std::env::consts::OS),
         json_str(std::env::consts::ARCH),
         sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
@@ -516,7 +564,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sizes;
+    use super::{parse_sizes, throughput_size_order};
 
     #[test]
     fn parses_configured_message_sizes() {
@@ -528,5 +576,12 @@ mod tests {
         for input in ["", "0", "1025", "16,16", "abc"] {
             assert!(parse_sizes(input).is_err(), "accepted {input:?}");
         }
+    }
+
+    #[test]
+    fn rotates_throughput_size_order_between_runs() {
+        assert_eq!(throughput_size_order(0, 3), [0, 1, 2]);
+        assert_eq!(throughput_size_order(1, 3), [1, 2, 0]);
+        assert_eq!(throughput_size_order(2, 3), [2, 0, 1]);
     }
 }

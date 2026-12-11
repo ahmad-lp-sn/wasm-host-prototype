@@ -223,10 +223,13 @@ const table = (el, head, rows) => {
 /* ---------- header, KPIs, insights ---------- */
 const when = new Date(D.meta.generated_unix * 1000).toLocaleString();
 const largestPayload = Math.max(...D.meta.message_sizes);
-$("meta").textContent = `${D.meta.os}/${D.meta.arch} · ${D.meta.cpus} CPUs · ${D.meta.iterations} samples/series · message sizes ${D.meta.message_sizes.map(n => `${n} B`).join(", ")} · epoch tick ${D.meta.epoch_ms} ms · generated ${when}`;
+$("meta").textContent = `${D.meta.os}/${D.meta.arch} · ${D.meta.cpus} CPUs · ${D.meta.iterations} samples/series · message sizes ${D.meta.message_sizes.map(n => `${n} B`).join(", ")} · throughput ${D.meta.throughput_exchanges} exchanges × ${D.meta.throughput_runs || 1} run(s)/size (${D.meta.throughput_warmup_exchanges_per_size || 0} warm-up/size) · epoch tick ${D.meta.epoch_ms} ms · generated ${when}`;
 const sc = n => (D.scalars.find(s => s.name === `${n} (${largestPayload} B)`) || { value: 0 }).value;
 const rt = S("roundtrip").st, kill = S("kill").st, spawn = S("spawn").st;
 const dur = S("resp_during").st, bef = S("resp_before").st, aft = S("resp_after").st;
+const throughputRunNote = D.meta.throughput_runs > 1
+  ? "Compare the slowest/fastest run values and repeat for stable comparisons."
+  : "This report has one timed run per size; repeat it to assess run-to-run variation.";
 const kpis = [
   ["Exchange p50", fmtUs(rt.p50), `p99 ${fmtUs(rt.p99)}`],
   ["Per-hop latency (est.)", fmtUs(rt.p50 / 8), "p50 / 8 routed hops"],
@@ -245,6 +248,7 @@ $("insights").innerHTML = [
   `A runaway module is preempted in <b>${fmtUs(kill.p50)}</b> (p50) / ${fmtUs(kill.max)} (max), far below the 2 s requirement.`,
   hang ? `The last <code>hang</code> instance burned ${fmtUs(hang.busy_us)} of guest time before being killed and held ${fmtBytes(hang.peak_memory_bytes)} of linear memory.` : "",
   `Process peak RSS was ${fmtKb(D.process.peak_rss_kb)}; sandboxed guests use ${D.modules.map(m => `${m.id} ${fmtBytes(m.peak_memory_bytes)}`).join(", ")} of linear memory.`,
+  `Throughput counts sequential full exchanges: each one waits for the ping-pong to finish and routes 8 messages (7 guest-module deliveries), so exchanges/s is not bytes/s. Fixed routing and scheduling costs can dominate at these payload sizes, so the rate need not fall as payload size grows. The earlier runner used one timed pass in configured order without per-size warm-up; a single higher rate for a larger payload may reflect that run-order/warm-state bias or normal variation, not prove that larger messages are faster. ${throughputRunNote}`,
 ].filter(Boolean).map(t => `<li>${t}</li>`).join("");
 
 /* ---------- latency explorer ---------- */

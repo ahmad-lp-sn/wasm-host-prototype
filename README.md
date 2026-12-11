@@ -40,9 +40,19 @@ cargo run --release -p host --bin benchmark -- \
   --json-out benchmark-output/results.json
 ```
 
-Each configured size gets its own latency series; the largest configured size is also used
-for warm-up, responsiveness, and throughput measurements. The HTML report is self-contained
-and phone-friendly. The JSON file contains the same raw samples and process/module metrics.
+Each configured size gets its own latency and throughput measurements. Throughput measurements
+warm up each size (up to 100 exchanges), then run four timed passes in a rotated size order;
+the reported exchange rate is the total exchanges divided by total timed duration. A complete
+exchange is sequential and routes eight messages (seven guest-module deliveries), so exchanges/s
+is not bytes/s. Fixed routing and scheduling costs can dominate at these payload sizes, and the
+rate is not expected to scale monotonically with payload size. A single larger-payload rate above
+a smaller-payload rate may reflect measurement variation; it does not establish that larger
+messages are faster. In particular, the earlier runner used one timed pass in configured order
+without per-size throughput warm-up, so its size-to-size comparison was vulnerable to warm-state
+and run-order effects. Compare the slowest/fastest run values and repeat the benchmark for stable
+comparisons. The largest configured size is used for baseline and responsiveness measurements.
+The HTML report is self-contained and phone-friendly. The JSON file contains the same raw samples
+and process/module metrics.
 
 Run the **Wasm host benchmark** workflow from the GitHub Actions tab to download the
 `wasm-benchmark-<run>-<attempt>` artifact. Other workflows can call it as a reusable workflow:
