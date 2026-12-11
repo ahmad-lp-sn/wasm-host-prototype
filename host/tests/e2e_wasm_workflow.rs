@@ -8,9 +8,15 @@ use std::time::{Duration, Instant};
 use host::router::{Envelope, HOST_ID};
 use host::sandbox::{Sandbox, SandboxConfig};
 use host::supervisor::{ModuleSpec, ModuleState, Supervisor};
+use serde::{Deserialize, Serialize};
 
 const WAIT: Duration = Duration::from_secs(5);
 const GUESTS: [&str; 3] = ["guest_ping", "guest_pong", "guest_hang"];
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct JsonPayload {
+    data: String,
+}
 
 fn target_dir() -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
@@ -104,6 +110,74 @@ async fn ping_pong_payload_routing() {
     let status = sup.list_modules();
     let ping = status.iter().find(|m| m.id == "ping").unwrap();
     let pong = status.iter().find(|m| m.id == "pong").unwrap();
+    assert_eq!((ping.messages_received, ping.messages_sent), (4, 4));
+    assert_eq!((pong.messages_received, pong.messages_sent), (3, 3));
+}
+
+#[tokio::test]
+async fn json_ping_pong_parses_and_reserializes_each_message() {
+    let sup = supervisor();
+    spawn(&sup, "ping", "guest_ping").await;
+    spawn(&sup, "pong", "guest_pong").await;
+    let object = JsonPayload {
+        data: "R4nd0mD4t4NotRepetitive".into(),
+    };
+    let payload = serde_json::to_vec(&object).unwrap();
+
+    sup.send_to_module(
+        "ping",
+        Envelope::new(HOST_ID, "ping", "json_start", payload.clone()),
+    )
+    .await
+    .unwrap();
+    let done = sup
+        .recv_host(WAIT)
+        .await
+        .expect("JSON exchange did not finish");
+    assert_eq!(
+        (done.from.as_str(), done.kind.as_str()),
+        ("ping", "json_done")
+    );
+    assert_eq!(
+        serde_json::from_slice::<JsonPayload>(&done.payload).unwrap(),
+        object
+    );
+
+    let trace = sup.router().trace();
+    assert_eq!(trace.len(), 8);
+    let path: Vec<_> = trace
+        .iter()
+        .map(|envelope| {
+            (
+                envelope.from.as_str(),
+                envelope.to.as_str(),
+                envelope.kind.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        path,
+        [
+            ("host", "ping", "json_start"),
+            ("ping", "pong", "json_ping"),
+            ("pong", "ping", "json_pong"),
+            ("ping", "pong", "json_ping"),
+            ("pong", "ping", "json_pong"),
+            ("ping", "pong", "json_ping"),
+            ("pong", "ping", "json_pong"),
+            ("ping", "host", "json_done"),
+        ]
+    );
+    for envelope in trace {
+        assert_eq!(envelope.payload, payload);
+        assert_eq!(
+            serde_json::from_slice::<JsonPayload>(&envelope.payload).unwrap(),
+            object
+        );
+    }
+    let status = sup.list_modules();
+    let ping = status.iter().find(|module| module.id == "ping").unwrap();
+    let pong = status.iter().find(|module| module.id == "pong").unwrap();
     assert_eq!((ping.messages_received, ping.messages_sent), (4, 4));
     assert_eq!((pong.messages_received, pong.messages_sent), (3, 3));
 }

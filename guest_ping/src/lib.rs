@@ -3,6 +3,8 @@
 
 use std::cell::Cell;
 
+use serde::{Deserialize, Serialize};
+
 #[link(wasm_import_module = "host")]
 extern "C" {
     fn send_message(
@@ -16,6 +18,11 @@ extern "C" {
 }
 
 const ROUNDS: u32 = 3;
+
+#[derive(Deserialize, Serialize)]
+struct JsonPayload {
+    data: String,
+}
 
 thread_local! {
     static PONGS: Cell<u32> = const { Cell::new(0) };
@@ -33,6 +40,11 @@ fn send(to: &str, kind: &str, payload: &[u8]) -> i32 {
             payload.len(),
         )
     }
+}
+
+fn json_roundtrip(payload: &[u8]) -> Option<Vec<u8>> {
+    let value: JsonPayload = serde_json::from_slice(payload).ok()?;
+    serde_json::to_vec(&value).ok()
 }
 
 #[no_mangle]
@@ -58,6 +70,13 @@ pub extern "C" fn handle_message(
             PONGS.with(|c| c.set(0));
             send("pong", "ping", payload)
         }
+        b"json_start" => {
+            PONGS.with(|c| c.set(0));
+            let Some(payload) = json_roundtrip(payload) else {
+                return -1;
+            };
+            send("pong", "json_ping", &payload)
+        }
         b"pong" => {
             let count = PONGS.with(|c| {
                 c.set(c.get() + 1);
@@ -69,6 +88,20 @@ pub extern "C" fn handle_message(
                 let mut out = format!("count={count};").into_bytes();
                 out.extend_from_slice(payload);
                 send("host", "done", &out)
+            }
+        }
+        b"json_pong" => {
+            let Some(payload) = json_roundtrip(payload) else {
+                return -1;
+            };
+            let count = PONGS.with(|c| {
+                c.set(c.get() + 1);
+                c.get()
+            });
+            if count < ROUNDS {
+                send("pong", "json_ping", &payload)
+            } else {
+                send("host", "json_done", &payload)
             }
         }
         _ => -1,

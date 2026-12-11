@@ -12,11 +12,20 @@ use anyhow::{ensure, Context, Result};
 use host::router::{Envelope, HOST_ID};
 use host::sandbox::{Sandbox, SandboxConfig};
 use host::supervisor::{ModuleSpec, Supervisor};
+use serde::{Deserialize, Serialize};
 
 const TEMPLATE: &str = include_str!("../../../report/template.html");
 const WAIT: Duration = Duration::from_secs(10);
 const THROUGHPUT_RUNS: usize = 4;
 const THROUGHPUT_WARMUP_EXCHANGES: usize = 100;
+const JSON_FIXED_BYTES: usize = 11;
+const JSON_DATA_ALPHABET: &[u8] =
+    b" !#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct JsonPayload {
+    data: String,
+}
 
 struct Series {
     id: String,
@@ -104,6 +113,72 @@ async fn throughput_exchange(sup: &Supervisor, text: &str, bytes: usize) -> Resu
     Ok(started.elapsed())
 }
 
+async fn json_exchange(
+    sup: &Supervisor,
+    object: &JsonPayload,
+    expected_bytes: usize,
+) -> Result<Duration> {
+    let started = Instant::now();
+    let payload = serde_json::to_vec(object).context("could not serialize JSON payload")?;
+    ensure!(
+        payload.len() == expected_bytes,
+        "expected {expected_bytes}-byte JSON payload, serialized {} bytes",
+        payload.len()
+    );
+    sup.send_to_module(
+        "ping",
+        Envelope::new(HOST_ID, "ping", "json_start", payload),
+    )
+    .await?;
+    let done = sup
+        .recv_host(WAIT)
+        .await
+        .context("JSON ping-pong never finished")?;
+    ensure!(
+        done.from == "ping" && done.kind == "json_done",
+        "unexpected JSON reply from {} with kind {}",
+        done.from,
+        done.kind
+    );
+    ensure!(
+        done.payload.len() == expected_bytes,
+        "expected {expected_bytes}-byte JSON reply, received {} bytes",
+        done.payload.len()
+    );
+    let returned: JsonPayload =
+        serde_json::from_slice(&done.payload).context("module returned invalid JSON")?;
+    ensure!(
+        returned == *object,
+        "JSON payload changed during {expected_bytes}-byte exchange"
+    );
+    Ok(started.elapsed())
+}
+
+fn json_payload(size: usize) -> Result<JsonPayload> {
+    ensure!(
+        size > JSON_FIXED_BYTES,
+        "JSON message sizes must be between 12 and 1024 bytes to include non-empty data"
+    );
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ size as u64;
+    let data = (0..size - JSON_FIXED_BYTES)
+        .map(|_| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let value = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            JSON_DATA_ALPHABET[(value % JSON_DATA_ALPHABET.len() as u64) as usize] as char
+        })
+        .collect();
+    let object = JsonPayload { data };
+    let serialized = serde_json::to_vec(&object).context("could not serialize JSON payload")?;
+    ensure!(
+        serialized.len() == size,
+        "expected {size}-byte JSON payload, serialized {} bytes",
+        serialized.len()
+    );
+    Ok(object)
+}
+
 fn throughput_size_order(round: usize, size_count: usize) -> Vec<usize> {
     (0..size_count)
         .map(|offset| (offset + round) % size_count)
@@ -118,8 +193,8 @@ fn parse_sizes(s: &str) -> Result<Vec<usize>> {
             .parse()
             .with_context(|| format!("invalid message size `{part}`"))?;
         ensure!(
-            size > 0 && size <= 1024,
-            "message sizes must be between 1 and 1024 bytes"
+            size >= JSON_FIXED_BYTES + 1 && size <= 1024,
+            "message sizes must be between 12 and 1024 bytes"
         );
         ensure!(!sizes.contains(&size), "duplicate message size {size}");
         sizes.push(size);
@@ -298,6 +373,23 @@ async fn main() -> Result<()> {
         });
     }
 
+    phase("JSON payload sizes");
+    for bytes in &sizes {
+        let object = json_payload(*bytes)?;
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            samples.push(json_exchange(&sup, &object, *bytes).await?.as_micros());
+        }
+        series.push(Series {
+            id: format!("json_payload_{bytes}"),
+            group: "json_payload",
+            title: format!("JSON payload ({bytes} B)"),
+            description: "Full ping-pong exchange carrying an unchanged JSON object of this exact serialized size. The host serializes and parses it; both guests parse and reserialize it on each hop.",
+            samples_us: samples,
+            size_bytes: Some(*bytes),
+        });
+    }
+
     phase("kill loop");
     eprintln!("kill latency + responsiveness");
     let mut kill = Vec::new();
@@ -445,6 +537,93 @@ async fn main() -> Result<()> {
         });
     }
 
+    phase("JSON throughput by payload size");
+    let json_payloads: Vec<(usize, JsonPayload)> = sizes
+        .iter()
+        .map(|bytes| Ok((*bytes, json_payload(*bytes)?)))
+        .collect::<Result<_>>()?;
+    for (bytes, object) in &json_payloads {
+        for _ in 0..warmup_exchanges {
+            json_exchange(&sup, object, *bytes).await?;
+        }
+    }
+
+    let mut json_samples: Vec<Vec<u128>> = (0..sizes.len())
+        .map(|_| Vec::with_capacity(throughput_exchanges * THROUGHPUT_RUNS))
+        .collect();
+    let mut json_run_seconds: Vec<Vec<f64>> = (0..sizes.len())
+        .map(|_| Vec::with_capacity(THROUGHPUT_RUNS))
+        .collect();
+    for round in 0..THROUGHPUT_RUNS {
+        for size_index in throughput_size_order(round, sizes.len()) {
+            let (bytes, object) = &json_payloads[size_index];
+            let before: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
+            let started = Instant::now();
+            for _ in 0..throughput_exchanges {
+                json_samples[size_index]
+                    .push(json_exchange(&sup, object, *bytes).await?.as_micros());
+            }
+            json_run_seconds[size_index].push(started.elapsed().as_secs_f64());
+            let after_count: u64 = sup.list_modules().iter().map(|m| m.messages_received).sum();
+            let delivered = after_count - before;
+            ensure!(
+                delivered == (throughput_exchanges * 7) as u64,
+                "expected {} module deliveries for {bytes}-byte JSON run, observed {delivered}",
+                throughput_exchanges * 7
+            );
+        }
+    }
+
+    for (size_index, bytes) in sizes.iter().enumerate() {
+        let total_seconds: f64 = json_run_seconds[size_index].iter().sum();
+        let total_exchanges = (throughput_exchanges * THROUGHPUT_RUNS) as f64;
+        let mut run_rates: Vec<f64> = json_run_seconds[size_index]
+            .iter()
+            .map(|secs| throughput_exchanges as f64 / secs)
+            .collect();
+        run_rates.sort_by(f64::total_cmp);
+        let delivered = (throughput_exchanges * THROUGHPUT_RUNS * 7) as f64;
+        let suffix = format!("({bytes} B)");
+        scalars.push((
+            format!("JSON exchanges / second {suffix}"),
+            total_exchanges / total_seconds,
+            "ex/s",
+        ));
+        scalars.push((
+            format!("JSON exchanges / second (slowest run) {suffix}"),
+            run_rates[0],
+            "ex/s",
+        ));
+        scalars.push((
+            format!("JSON exchanges / second (fastest run) {suffix}"),
+            run_rates[THROUGHPUT_RUNS - 1],
+            "ex/s",
+        ));
+        scalars.push((
+            format!("JSON module deliveries / second {suffix}"),
+            delivered / total_seconds,
+            "msg/s",
+        ));
+        scalars.push((
+            format!("JSON throughput run duration {suffix}"),
+            total_seconds * 1000.0,
+            "ms",
+        ));
+        scalars.push((
+            format!("JSON module deliveries {suffix}"),
+            delivered,
+            "msgs",
+        ));
+        series.push(Series {
+            id: format!("json_throughput_{bytes}"),
+            group: "json_throughput",
+            title: format!("JSON throughput samples ({bytes} B)"),
+            description: "Individual sequential JSON ping-pong exchange samples across four timed runs with the same warm-up and order rotation as the plain-byte workload.",
+            samples_us: std::mem::take(&mut json_samples[size_index]),
+            size_bytes: Some(*bytes),
+        });
+    }
+
     phase("idle");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let throughput_end = clock.elapsed().as_millis();
@@ -564,7 +743,10 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_sizes, throughput_size_order};
+    use super::{
+        json_payload, parse_sizes, throughput_size_order, JsonPayload, JSON_DATA_ALPHABET,
+        JSON_FIXED_BYTES,
+    };
 
     #[test]
     fn parses_configured_message_sizes() {
@@ -573,9 +755,33 @@ mod tests {
 
     #[test]
     fn rejects_invalid_message_sizes() {
-        for input in ["", "0", "1025", "16,16", "abc"] {
+        for input in ["", "0", "11", "1025", "16,16", "abc"] {
             assert!(parse_sizes(input).is_err(), "accepted {input:?}");
         }
+    }
+
+    #[test]
+    fn generates_repeatable_json_at_the_requested_size() {
+        let first = json_payload(32).unwrap();
+        let second = json_payload(32).unwrap();
+        let encoded = serde_json::to_vec(&first).unwrap();
+        let decoded: JsonPayload = serde_json::from_slice(&encoded).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(decoded, first);
+        assert_eq!(encoded.len(), 32);
+        assert_eq!(first.data.len(), 32 - JSON_FIXED_BYTES);
+        assert_eq!(JSON_DATA_ALPHABET.len(), 93);
+        assert!(first
+            .data
+            .bytes()
+            .all(|byte| byte >= b' ' && byte != b'"' && byte != b'\\'));
+        assert!(first
+            .data
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] != pair[1]));
+        assert!(json_payload(11).is_err());
     }
 
     #[test]

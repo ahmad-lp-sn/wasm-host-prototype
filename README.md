@@ -26,10 +26,25 @@ per-module accounting). Open it directly in a browser. Regenerate it with:
 cargo run --release -p host --bin experiment   # writes report/report.html (template: report/template.html)
 ```
 
+### Explore the interactive charts
+
+[Open the interactive experiment report](report/report.html). GitHub's README renderer does not
+run JavaScript embedded in HTML, so clone or download the file and open it in a browser to use the
+controls. The checked-in report is a saved snapshot; regenerate it with the command above to see
+the latest measurements.
+
+| Chart | What it shows | How to explore |
+|---|---|---|
+| Latency explorer | Latency distribution for each lifecycle, payload, and JSON series | Select a series, then switch between histogram, ordered samples, and CDF; toggle log scale |
+| Responsiveness | Exchange latency before, during, and after a runaway guest | Compare the three CDF curves |
+| Payload scaling | p50 and p99 latency by payload size | Compare plain-byte and JSON series at the same size |
+| CPU and memory | Process and per-module resource use over experiment phases | Switch resource tabs and inspect phase-level summaries |
+| Measurements | Throughput rates, per-module accounting, and raw values | Compare JSON and byte exchanges/s, or download the raw JSON |
+
 
 ## Configurable benchmark + GitHub Actions artifact
 
-Run locally (sizes must be 1–1024 bytes):
+Run locally (sizes must be 12–1024 bytes):
 
 ```sh
 cargo run --release -p host --bin benchmark -- \
@@ -54,10 +69,30 @@ comparisons. The largest configured size is used for baseline and responsiveness
 The HTML report is self-contained and phone-friendly. The JSON file contains the same raw samples
 and process/module metrics.
 
-Run the **Wasm host benchmark** workflow from the GitHub Actions tab to download the
-`wasm-benchmark-<run>-<attempt>` artifact. Other workflows can call it as a reusable workflow:
+The report also runs a JSON workload at the same configured sizes. Its total serialized JSON
+payload is exactly the selected size and has the shape `{"data":"…"}`; the data is deterministic,
+seeded random-looking text so it is repeatable and avoids repeated-character payloads. The host
+serializes the object and parses the final reply, while both guest modules parse and reserialize
+the unchanged object on every hop. This measures JSON handling plus routing; it does not measure
+compression. The 12-byte minimum allows the object to contain at least one data character.
+
+Each successful run of the **Wasm host benchmark** workflow publishes the interactive report to
+[GitHub Pages](https://ahmad-lp-sn.github.io/wasm-host-prototype/); the matching raw results are
+available as [`results.json`](https://ahmad-lp-sn.github.io/wasm-host-prototype/results.json).
+Each deployment replaces the previous published results. Before the first run, enable Pages in
+**Settings → Pages → Build and deployment → Source: GitHub Actions**. The workflow also uploads a
+downloadable `wasm-benchmark-<run>-<attempt>` artifact.
+
+Other workflows can call the benchmark as a reusable workflow. To allow it to publish this
+repository's Pages site, the caller must grant the deployment permissions:
 
 ```yaml
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+  pages: write
+
 jobs:
   benchmark:
     uses: ahmad-lp-sn/wasm-host-prototype/.github/workflows/benchmark.yml@main
@@ -66,3 +101,6 @@ jobs:
       iterations: 200
       throughput_exchanges: 2000
 ```
+
+Reusable workflows called from a different repository run in the caller's repository context; to
+publish there, that repository must enable Pages and grant the same permissions.

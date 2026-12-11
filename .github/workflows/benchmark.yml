@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       message_sizes:
-        description: Comma-separated payload sizes in bytes (1–1024), e.g. 16,64,256,1024
+        description: Comma-separated payload sizes in bytes (12–1024), e.g. 16,64,256,1024
         required: true
         type: string
         default: "16,64,256,1024"
@@ -21,7 +21,7 @@ on:
   workflow_call:
     inputs:
       message_sizes:
-        description: Comma-separated payload sizes in bytes (1–1024)
+        description: Comma-separated payload sizes in bytes (12–1024)
         required: false
         type: string
         default: "16,64,256,1024"
@@ -87,3 +87,40 @@ jobs:
           path: benchmark-output/
           if-no-files-found: error
           retention-days: 30
+
+  publish-pages:
+    name: Publish benchmark to GitHub Pages
+    needs: benchmark
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      pages: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Download this run's benchmark
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-site
+
+      - name: Publish report as the site home page
+        run: cp benchmark-site/report.html benchmark-site/index.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: benchmark-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

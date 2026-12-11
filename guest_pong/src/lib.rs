@@ -1,6 +1,8 @@
 //! Guest B: transforms `ping` payloads (ASCII uppercase + `!`) and replies to the
 //! sender with kind `pong`.
 
+use serde::{Deserialize, Serialize};
+
 #[link(wasm_import_module = "host")]
 extern "C" {
     fn send_message(
@@ -11,6 +13,11 @@ extern "C" {
         payload_ptr: *const u8,
         payload_len: usize,
     ) -> i32;
+}
+
+#[derive(Deserialize, Serialize)]
+struct JsonPayload {
+    data: String,
 }
 
 #[no_mangle]
@@ -32,20 +39,41 @@ pub extern "C" fn handle_message(
     let kind = &buf[from_len..from_len + kind_len];
     let payload = &buf[from_len + kind_len..];
 
-    if kind != b"ping" {
-        return -1;
-    }
-    let mut reply = payload.to_ascii_uppercase();
-    reply.push(b'!');
-    // SAFETY: all pointers/lengths describe live slices in linear memory.
-    unsafe {
-        send_message(
-            from.as_ptr(),
-            from.len(),
-            b"pong".as_ptr(),
-            4,
-            reply.as_ptr(),
-            reply.len(),
-        )
+    match kind {
+        b"ping" => {
+            let mut reply = payload.to_ascii_uppercase();
+            reply.push(b'!');
+            // SAFETY: all pointers/lengths describe live slices in linear memory.
+            unsafe {
+                send_message(
+                    from.as_ptr(),
+                    from.len(),
+                    b"pong".as_ptr(),
+                    4,
+                    reply.as_ptr(),
+                    reply.len(),
+                )
+            }
+        }
+        b"json_ping" => {
+            let Ok(value) = serde_json::from_slice::<JsonPayload>(payload) else {
+                return -1;
+            };
+            let Ok(reply) = serde_json::to_vec(&value) else {
+                return -1;
+            };
+            // SAFETY: all pointers/lengths describe live slices in linear memory.
+            unsafe {
+                send_message(
+                    from.as_ptr(),
+                    from.len(),
+                    b"json_pong".as_ptr(),
+                    9,
+                    reply.as_ptr(),
+                    reply.len(),
+                )
+            }
+        }
+        _ => -1,
     }
 }
