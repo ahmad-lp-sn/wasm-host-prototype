@@ -23,10 +23,23 @@ const MAX_RUNS: usize = 100;
 const MAX_TELEMETRY_BYTES: u64 = 8 * 1024 * 1024;
 const MODULE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+const JSON_FIXED_BYTES: usize = 11;
+const JSON_DATA_ALPHABET: &[u8] =
+    b" !#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PayloadFormat {
+    #[default]
+    Bytes,
+    Json,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct RunConfig {
     payload_bytes: usize,
+    #[serde(default)]
+    payload_format: PayloadFormat,
     exchange_interval_ms: u64,
     sample_interval_ms: u64,
     auto_stop_minutes: u64,
@@ -40,6 +53,7 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             payload_bytes: 256,
+            payload_format: PayloadFormat::Bytes,
             exchange_interval_ms: 100,
             sample_interval_ms: 1000,
             auto_stop_minutes: 0,
@@ -122,6 +136,11 @@ struct MetricSample {
     cpu_percent: f64,
     threads: u64,
     modules: Vec<ModuleMetric>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct JsonPayload {
+    data: String,
 }
 
 #[derive(Default)]
@@ -384,7 +403,10 @@ async fn run_workload(
             .await?;
     }
 
-    let payload = vec![b'a'; config.payload_bytes];
+    let payload = match config.payload_format {
+        PayloadFormat::Bytes => WorkloadPayload::Bytes(vec![b'a'; config.payload_bytes]),
+        PayloadFormat::Json => WorkloadPayload::Json(json_payload(config.payload_bytes)?),
+    };
     let mut exchange_timer =
         tokio::time::interval(Duration::from_millis(config.exchange_interval_ms));
     exchange_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -470,26 +492,89 @@ async fn run_workload(
     Ok(stop_reason)
 }
 
-async fn exchange(supervisor: &Supervisor, payload: &[u8], timeout: Duration) -> Result<u128> {
-    let started = Instant::now();
-    supervisor
-        .send_to_module(
-            "ping",
-            Envelope::new(HOST_ID, "ping", "start", payload.to_vec()),
-        )
-        .await?;
-    let done = supervisor
-        .recv_host(timeout.saturating_mul(8))
-        .await
-        .context("timed out waiting for ping-pong response")?;
-    let mut transformed = payload.to_ascii_uppercase();
-    transformed.extend_from_slice(b"!!!");
-    let mut expected = format!("count=3;").into_bytes();
-    expected.extend_from_slice(&transformed);
+enum WorkloadPayload {
+    Bytes(Vec<u8>),
+    Json(JsonPayload),
+}
+
+fn json_payload(size: usize) -> Result<JsonPayload> {
     ensure!(
-        done.from == "ping" && done.kind == "done" && done.payload == expected,
-        "invalid ping-pong response"
+        (JSON_FIXED_BYTES + 1..=1024).contains(&size),
+        "JSON payload size must be between 12 and 1024 bytes"
     );
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ size as u64;
+    let data = (0..size - JSON_FIXED_BYTES)
+        .map(|_| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let value = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            JSON_DATA_ALPHABET[(value % JSON_DATA_ALPHABET.len() as u64) as usize] as char
+        })
+        .collect();
+    let object = JsonPayload { data };
+    let serialized = serde_json::to_vec(&object).context("could not serialize JSON payload")?;
+    ensure!(
+        serialized.len() == size,
+        "expected JSON payload of {size} bytes, got {}",
+        serialized.len()
+    );
+    Ok(object)
+}
+
+async fn exchange(
+    supervisor: &Supervisor,
+    payload: &WorkloadPayload,
+    timeout: Duration,
+) -> Result<u128> {
+    let started = Instant::now();
+    match payload {
+        WorkloadPayload::Bytes(bytes) => {
+            supervisor
+                .send_to_module(
+                    "ping",
+                    Envelope::new(HOST_ID, "ping", "start", bytes.clone()),
+                )
+                .await?;
+            let done = supervisor
+                .recv_host(timeout.saturating_mul(8))
+                .await
+                .context("timed out waiting for ping-pong response")?;
+            let mut transformed = bytes.to_ascii_uppercase();
+            transformed.extend_from_slice(b"!!!");
+            let mut expected = b"count=3;".to_vec();
+            expected.extend_from_slice(&transformed);
+            ensure!(
+                done.from == "ping" && done.kind == "done" && done.payload == expected,
+                "invalid ping-pong response"
+            );
+        }
+        WorkloadPayload::Json(object) => {
+            let payload = serde_json::to_vec(object).context("could not serialize JSON payload")?;
+            supervisor
+                .send_to_module(
+                    "ping",
+                    Envelope::new(HOST_ID, "ping", "json_start", payload),
+                )
+                .await?;
+            let done = supervisor
+                .recv_host(timeout.saturating_mul(8))
+                .await
+                .context("timed out waiting for JSON ping-pong response")?;
+            ensure!(
+                done.from == "ping" && done.kind == "json_done",
+                "unexpected JSON response from {} with kind {}",
+                done.from,
+                done.kind
+            );
+            let returned: JsonPayload =
+                serde_json::from_slice(&done.payload).context("module returned invalid JSON")?;
+            ensure!(
+                returned == *object,
+                "JSON payload changed during guest exchange"
+            );
+        }
+    }
     Ok(started.elapsed().as_micros())
 }
 
@@ -662,5 +747,27 @@ mod tests {
         config.payload_bytes = 256;
         config.sample_interval_ms = 249;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn json_payload_has_exact_size_and_roundtrips() {
+        for size in [12, 64, 1024] {
+            let payload = json_payload(size).unwrap();
+            let serialized = serde_json::to_vec(&payload).unwrap();
+            assert_eq!(serialized.len(), size);
+            assert_eq!(
+                serde_json::from_slice::<JsonPayload>(&serialized).unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[test]
+    fn run_config_defaults_legacy_runs_to_byte_payloads() {
+        let config: RunConfig = serde_json::from_str(
+            r#"{"payload_bytes":256,"exchange_interval_ms":100,"sample_interval_ms":1000,"auto_stop_minutes":0,"memory_mib":64,"max_table_elements":10000,"epoch_interval_ms":10,"call_timeout_ms":5000}"#,
+        )
+        .unwrap();
+        assert_eq!(config.payload_format, PayloadFormat::Bytes);
     }
 }

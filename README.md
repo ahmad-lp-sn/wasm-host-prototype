@@ -54,6 +54,7 @@ running directly on a non-Linux host.
 | Parameter | Valid range | Effect |
 |---|---:|---|
 | Payload size | 12-1024 bytes | Bytes sent in each ping/pong exchange |
+| Payload format | Plain bytes or JSON | JSON mode sends an exact-size `{"data":"..."}` object through both guests |
 | Exchange interval | 10-5000 ms | Delay between workload exchanges |
 | Sample interval | 250-10,000 ms | Frequency of resource/throughput samples |
 | Auto-stop | 0-1440 minutes | `0` runs until Stop is pressed |
@@ -65,6 +66,11 @@ running directly on a non-Linux host.
 The host validates settings before creating the sandbox. Telemetry storage is bounded: the
 dashboard retains at most 10,000 samples, compacts the JSONL file after it
 exceeds 8 MiB, and keeps at most 100 run records.
+
+Plain bytes are the default payload format. In JSON mode, the host serializes an object whose
+serialized size matches the selected payload size. Both `ping.wasm` and `pong.wasm` parse that
+JSON and serialize it again on each hop; the host checks that the returned object is unchanged.
+This measures JSON parsing/serialization together with routing, not compression.
 
 ### Experiment and communication diagrams
 

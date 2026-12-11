@@ -43,11 +43,11 @@
     .wide { grid-column: span 12; }
     .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: .8rem; }
-    input {
+    input, select {
       width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px;
       background: #0d1728; color: var(--text); font: inherit; outline: none;
     }
-    input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #6ea8fe22; }
+    input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #6ea8fe22; }
     .hint { margin: 12px 0 14px; font-size: .76rem; }
     .actions { display: flex; gap: 10px; }
     button { border: 0; border-radius: 8px; padding: 10px 14px; color: #071426; background: var(--accent); font: inherit; font-weight: 700; cursor: pointer; }
@@ -104,6 +104,12 @@
       <form id="config">
         <div class="fields">
           <label>Payload (bytes)<input name="payload_bytes" type="number" min="12" max="1024" value="256" required></label>
+          <label>Payload format
+            <select name="payload_format">
+              <option value="bytes" selected>Plain bytes</option>
+              <option value="json">JSON object</option>
+            </select>
+          </label>
           <label>Exchange interval (ms)<input name="exchange_interval_ms" type="number" min="10" max="5000" value="100" required></label>
           <label>Sample interval (ms)<input name="sample_interval_ms" type="number" min="250" max="10000" value="1000" required></label>
           <label>Auto-stop (minutes)<input name="auto_stop_minutes" type="number" min="0" max="1440" value="0" required></label>
@@ -112,7 +118,7 @@
           <label>Epoch interval (ms)<input name="epoch_interval_ms" type="number" min="1" max="1000" value="10" required></label>
           <label>Guest call timeout (ms)<input name="call_timeout_ms" type="number" min="10" max="60000" value="5000" required></label>
         </div>
-        <p class="hint">Set auto-stop to 0 to keep running until you press Stop. All values are checked by the host.</p>
+        <p class="hint">Set auto-stop to 0 to keep running until you press Stop. JSON mode sends an exact-size {"data":"..."} object that both guests parse and reserialize. All values are checked by the host.</p>
         <div class="actions">
           <button id="start" type="submit">Start experiment</button>
           <button id="stop" class="stop" type="button" disabled>Stop</button>
@@ -275,10 +281,11 @@
       return;
     }
     target.replaceChildren(makeTable(
-      ["Run", "Started", "Status", "Payload", "Exchange interval", "Memory cap", "Result"],
+      ["Run", "Started", "Status", "Payload", "Exchange interval", "Memory cap", "Format", "Result"],
       runs.slice(0, 20).map(run => [
         run.id, time(run.started_at_ms), run.status, `${run.config.payload_bytes} B`,
-        `${run.config.exchange_interval_ms} ms`, `${run.config.memory_mib} MiB`, run.error || "-"
+        `${run.config.exchange_interval_ms} ms`, `${run.config.memory_mib} MiB`,
+        run.config.payload_format === "json" ? "JSON" : "Plain bytes", run.error || "-"
       ])
     ));
   }
@@ -306,7 +313,7 @@
       setMetric("rss", latest ? fmt(latest.rss_kb / 1024) : "-", "MiB");
       setMetric("total", latest ? latest.exchanges_total.toLocaleString() : "0", "");
       document.querySelector("#runMeta").textContent = displayRun
-        ? `Run ${displayRun.id} | started ${time(displayRun.started_at_ms)} | payload ${displayRun.config.payload_bytes} B | sampling every ${displayRun.config.sample_interval_ms} ms`
+        ? `Run ${displayRun.id} | started ${time(displayRun.started_at_ms)} | ${displayRun.config.payload_format === "json" ? "JSON" : "plain-byte"} payload ${displayRun.config.payload_bytes} B | sampling every ${displayRun.config.sample_interval_ms} ms`
         : "No active run";
       if (current?.error) message.textContent = current.error;
 
