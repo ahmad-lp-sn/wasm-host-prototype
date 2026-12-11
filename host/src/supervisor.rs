@@ -81,11 +81,17 @@ pub struct ModuleStatus {
     pub state: ModuleState,
     pub messages_received: u64,
     pub messages_sent: u64,
+    /// Wall-clock microseconds spent executing guest code.
+    pub busy_micros: u64,
+    pub memory_bytes: u64,
+    pub peak_memory_bytes: u64,
+    pub wasm_bytes: u64,
 }
 
 struct Shared {
     state: Mutex<ModuleState>,
     received: AtomicU64,
+    wasm_bytes: u64,
     control: Arc<ModuleControl>,
 }
 
@@ -171,6 +177,7 @@ impl Supervisor {
         let shared = Arc::new(Shared {
             state: Mutex::new(ModuleState::Running),
             received: AtomicU64::new(0),
+            wasm_bytes: bytes.len() as u64,
             control,
         });
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -201,7 +208,7 @@ impl Supervisor {
                 handle: Some(handle),
             },
         );
-        println!("[SUPERVISOR] spawned module {id}");
+        log!("[SUPERVISOR] spawned module {id}");
         Ok(ModuleInfo {
             id,
             state: ModuleState::Running,
@@ -235,11 +242,11 @@ impl Supervisor {
         if let Some(tx) = stop_tx {
             let _ = tx.send(());
         }
-        println!("[SUPERVISOR] stopping module {module_id}");
+        log!("[SUPERVISOR] stopping module {module_id}");
 
         match tokio::time::timeout(timeout, &mut join).await {
             Ok(_) => {
-                println!("[SUPERVISOR] module {module_id} stopped");
+                log!("[SUPERVISOR] module {module_id} stopped");
                 Ok(())
             }
             Err(_) => {
@@ -274,7 +281,7 @@ impl Supervisor {
         }
         self.router.unregister(module_id);
         shared.set_state(ModuleState::Killed);
-        println!("[SUPERVISOR] killed module {module_id}");
+        log!("[SUPERVISOR] killed module {module_id}");
         Ok(())
     }
 
@@ -287,6 +294,14 @@ impl Supervisor {
                 state: entry.shared.state(),
                 messages_received: entry.shared.received.load(Ordering::Relaxed),
                 messages_sent: entry.shared.control.sent.load(Ordering::Relaxed),
+                busy_micros: entry.shared.control.busy_nanos.load(Ordering::Relaxed) / 1000,
+                memory_bytes: entry.shared.control.memory_bytes.load(Ordering::Relaxed),
+                peak_memory_bytes: entry
+                    .shared
+                    .control
+                    .peak_memory_bytes
+                    .load(Ordering::Relaxed),
+                wasm_bytes: entry.shared.wasm_bytes,
             })
             .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
@@ -319,9 +334,9 @@ async fn run_module(
                 shared.received.fetch_add(1, Ordering::Relaxed);
                 match guest.deliver(&envelope).await {
                     Ok(0) => {}
-                    Ok(code) => println!("[SANDBOX] module {id} returned status {code}"),
+                    Ok(code) => log!("[SANDBOX] module {id} returned status {code}"),
                     Err(err) => {
-                        println!("[SANDBOX] module {id} trapped: {err:#}");
+                        log!("[SANDBOX] module {id} trapped: {err:#}");
                         break ModuleState::Faulted;
                     }
                 }

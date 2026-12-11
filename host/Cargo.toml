@@ -3,6 +3,7 @@ name = "host"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "host"
 
 [dependencies]
 anyhow = "1"

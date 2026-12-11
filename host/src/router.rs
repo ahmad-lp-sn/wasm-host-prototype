@@ -78,14 +78,14 @@ impl Router {
         }
         let (tx, rx) = mpsc::channel(capacity.max(1));
         endpoints.insert(id.to_string(), tx);
-        println!("[ROUTER] registered endpoint {id}");
+        log!("[ROUTER] registered endpoint {id}");
         Ok(rx)
     }
 
     pub fn unregister(&self, id: &str) -> bool {
         let removed = self.endpoints.write().unwrap().remove(id).is_some();
         if removed {
-            println!("[ROUTER] unregistered endpoint {id}");
+            log!("[ROUTER] unregistered endpoint {id}");
         }
         removed
     }
@@ -104,7 +104,7 @@ impl Router {
         let traced = envelope.clone();
         match sender.try_send(envelope) {
             Ok(()) => {
-                println!(
+                log!(
                     "[ROUTER] {} -> {} kind={} bytes={}",
                     traced.from,
                     traced.to,

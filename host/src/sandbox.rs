@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasmtime::error::Context;
 use wasmtime::{
@@ -64,10 +64,16 @@ impl SandboxConfig {
 pub struct ModuleControl {
     pub kill: AtomicBool,
     pub sent: AtomicU64,
+    /// Wall-clock nanoseconds spent inside guest calls (updated live, every epoch tick).
+    pub busy_nanos: AtomicU64,
+    /// Current / peak linear memory in bytes, as granted by the limiter.
+    pub memory_bytes: AtomicU64,
+    pub peak_memory_bytes: AtomicU64,
 }
 
 /// Per-`Store` resource limiter.
 pub struct ModuleLimiter {
+    control: Arc<ModuleControl>,
     max_memory_bytes: usize,
     max_table_elements: usize,
     max_tables: usize,
@@ -82,7 +88,15 @@ impl ResourceLimiter for ModuleLimiter {
         _maximum: Option<usize>,
     ) -> Result<bool> {
         // `Ok(false)` makes `memory.grow` return -1 (or fails instantiation).
-        Ok(desired <= self.max_memory_bytes)
+        if desired > self.max_memory_bytes {
+            return Ok(false);
+        }
+        let bytes = desired as u64;
+        self.control.memory_bytes.store(bytes, Ordering::Relaxed);
+        self.control
+            .peak_memory_bytes
+            .fetch_max(bytes, Ordering::Relaxed);
+        Ok(true)
     }
 
     fn table_growing(
@@ -115,6 +129,19 @@ pub struct HostState {
     limiter: ModuleLimiter,
     ticks: u64,
     budget: u64,
+    last_accounted: Instant,
+}
+
+impl HostState {
+    /// Adds the time since the last accounting point to the module's busy counter.
+    fn account_busy(&mut self) {
+        let now = Instant::now();
+        let nanos = now.duration_since(self.last_accounted).as_nanos();
+        self.last_accounted = now;
+        self.control
+            .busy_nanos
+            .fetch_add(u64::try_from(nanos).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
 }
 
 /// Owns the engine and the background epoch ticker.
@@ -144,9 +171,11 @@ impl Sandbox {
             })
             .context("failed to start epoch ticker")?;
 
-        println!(
+        log!(
             "[SANDBOX] engine ready: epoch={:?} call_timeout={:?} max_memory={}B",
-            config.epoch_interval, config.call_timeout, config.max_memory_bytes
+            config.epoch_interval,
+            config.call_timeout,
+            config.max_memory_bytes
         );
         Ok(Arc::new(Self {
             engine,
@@ -178,8 +207,9 @@ impl Sandbox {
         let state = HostState {
             id: id.to_string(),
             router,
-            control,
+            control: control.clone(),
             limiter: ModuleLimiter {
+                control,
                 max_memory_bytes: self.config.max_memory_bytes,
                 max_table_elements: self.config.max_table_elements,
                 max_tables: self.config.max_tables,
@@ -187,6 +217,7 @@ impl Sandbox {
             },
             ticks: 0,
             budget: self.config.call_budget_ticks(),
+            last_accounted: Instant::now(),
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limiter);
@@ -194,6 +225,7 @@ impl Sandbox {
         // cancellable, and trap once the call budget or kill flag trips.
         store.epoch_deadline_callback(|mut ctx| {
             let state = ctx.data_mut();
+            state.account_busy();
             if state.control.kill.load(Ordering::Relaxed) {
                 bail!("module `{}` killed", state.id);
             }
@@ -287,7 +319,10 @@ impl GuestInstance {
             .get_typed_func::<P, R>(&mut self.store, name)
             .with_context(|| format!("missing or mistyped export `{name}`"))?;
         self.reset_deadline();
-        func.call_async(&mut self.store, params).await
+        self.store.data_mut().last_accounted = Instant::now();
+        let result = func.call_async(&mut self.store, params).await;
+        self.store.data_mut().account_busy();
+        result
     }
 
     /// Current size of the guest's exported `memory`, in bytes.

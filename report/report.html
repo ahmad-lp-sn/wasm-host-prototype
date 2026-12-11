@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Wasm Host Prototype – Experiment Report</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--mute:#8b949e;--acc:#58a6ff;--good:#3fb950;--bad:#f85149;--warn:#d29922;--r:12px}
+@media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--card:#fff;--line:#d0d7de;--fg:#1f2328;--mute:#59636e;--acc:#0969da}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+main{max-width:1100px;margin:0 auto;padding:12px}
+h1{font-size:1.45rem;margin:.6rem 0 .1rem}
+h2{font-size:1.15rem;margin:0 0 .6rem}
+p.sub,.mute{color:var(--mute)}
+p.sub{margin:.1rem 0 .8rem;font-size:.9rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin:14px 0}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.kpi{border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.kpi b{display:block;font-size:1.35rem;line-height:1.2}
+.kpi span{font-size:.78rem;color:var(--mute)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.chip,.tab,button,select{font:inherit;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:999px;padding:6px 12px;cursor:pointer;min-height:36px}
+.chip[aria-pressed=true],.tab[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+select{border-radius:8px;background:var(--card)}
+label{display:inline-flex;gap:6px;align-items:center;font-size:.9rem}
+input[type=range]{accent-color:var(--acc);max-width:160px}
+canvas{width:100%;height:280px;display:block;touch-action:pan-y;border-radius:8px}
+.tbl{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%;font-size:.85rem;white-space:nowrap}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right}
+th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:var(--card)}
+th{color:var(--mute);font-weight:600;cursor:pointer;user-select:none}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:.82rem;margin-top:6px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+.desc{font-size:.88rem;color:var(--mute);margin:.2rem 0 .6rem}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.75rem;border:1px solid var(--line)}
+.Running{color:var(--good)}.Killed{color:var(--bad)}.Stopped{color:var(--mute)}.Faulted{color:var(--warn)}
+.insights li{margin:.35rem 0}
+footer{color:var(--mute);font-size:.8rem;text-align:center;padding:10px 0 24px}
+@media (min-width:700px){canvas{height:340px}main{padding:20px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Wasm Host Prototype – Experiment Report</h1>
+<p class="sub" id="meta"></p>
+
+<section><h2>Highlights</h2><div class="grid" id="kpis"></div><ul class="insights" id="insights"></ul></section>
+
+<section>
+  <h2>Latency explorer</h2>
+  <div class="row" id="seriesChips"></div>
+  <div class="desc" id="seriesDesc"></div>
+  <div class="row">
+    <span id="viewTabs"></span>
+    <label><input type="checkbox" id="logScale"> log scale</label>
+    <label id="binsLabel">bins <input type="range" id="bins" min="5" max="80" value="30"></label>
+  </div>
+  <canvas id="latCanvas"></canvas>
+  <div class="tbl"><table id="statsTable"></table></div>
+</section>
+
+<section>
+  <h2>Compare</h2>
+  <p class="desc">Tap a canvas to inspect values. Peer latency before / during / after a runaway module, and how latency scales with payload size.</p>
+  <div class="row"><b>Responsiveness (CDF)</b></div>
+  <canvas id="respCanvas"></canvas>
+  <div class="legend" id="respLegend"></div>
+  <div class="row"><b>Payload size vs exchange latency (p50 / p99)</b></div>
+  <canvas id="payloadCanvas"></canvas>
+  <div class="legend" id="payloadLegend"></div>
+</section>
+
+<section>
+  <h2>CPU &amp; memory over time</h2>
+  <div class="row" id="resTabs"></div>
+  <canvas id="resCanvas"></canvas>
+  <div class="legend" id="resLegend"></div>
+  <div class="desc" id="phaseLegend"></div>
+  <div class="tbl"><table id="phaseTable"></table></div>
+</section>
+
+<section>
+  <h2>Per-module accounting</h2>
+  <p class="desc">Busy = wall-clock time spent inside guest calls (updated every epoch tick, so a spinning module shows ~100% CPU). Memory is the guest's linear memory. Counters reset when a module id is respawned; the table shows the last instance.</p>
+  <div class="tbl"><table id="modTable"></table></div>
+</section>
+
+<section>
+  <h2>All measurements</h2>
+  <div class="tbl"><table id="allTable"></table></div>
+  <div class="row"><button id="dl">Download raw JSON</button></div>
+</section>
+
+<footer>Generated by <code>cargo run --release -p host --bin experiment</code></footer>
+</main>
+
+<script id="data" type="application/json">{"meta":{"generated_unix":1796949130,"os":"linux","arch":"x86_64","cpus":2,"epoch_ms":10},"series":[{"id":"spawn","group":"lifecycle","title":"Module spawn","description":"spawn_module: read .wasm, compile, instantiate, register, start task.","samples_us":[17657,13465,18488,18266,16565,13364,13330,13561,13417,13849,13428,13987,13754,13505,13392,14117,13844,13511,13303,13636,14341,13631,13548,13976,14095,13915,13686,13707,13227,13752]},{"id":"stop","group":"lifecycle","title":"Graceful stop","description":"stop_module on an idle module, until its task has exited.","samples_us":[116,112,89,107,156,104,91,79,94,97,572,90,91,78,79,80,82,80,80,79,97,80,169,83,98,95,78,86,126,94]},{"id":"roundtrip","group":"latency","title":"Ping-pong exchange","description":"host -> ping -> pong -> ping -> pong -> ping -> pong -> ping -> host (8 routed messages, 3 round trips).","samples_us":[42,32,41,24,24,38,23,35,24,36,24,38,119,36,22,23,23,37,26,41,32,64,63,59,61,40,29,36,23,35,38,26,35,26,24,34,26,24,34,26,24,37,67,48,80,66,42,29,30,45,32,29,59,46,27,38,35,39,23,45,26,27,34,23,35,24,101,24,36,120,40,36,23,26,68,25,36,43,69,24,39,104,24,24,28,24,37,98,29,37,44,45,23,24,26,24,25,31,24,39,43,22,27,24,35,24,37,25,42,24,34,23,38,24,24,26,24,26,24,24,26,38,24,36,38,25,34,25,24,23,37,23,36,22,28,23,24,36,25,36,38,24,27,34,25,24,34,25,36,22,34,28,24,24,24,25,63,22,24,24,27,24,34,25,26,25,36,23,39,22,26,24,38,28,36,22,24,27,24,24,34,26,37,23,48,25,24,34,65,39,23,36,24,27,23,34,25,36,41,44,40,26,26,28,24,953,52,25,42,29,24,29,27,25,38,30,28,24,37,37,43,23,28,39,25,37,24,24,27,24,38,31,28,37,37,24,204,39,34,28,37,23,36,29,27,45,25,40,36,23,40,22,35,27,24,35,23,43,43,36,23,25,28,28,34,26,36,38,23,36,28,31,62,34,26,36,23,29,29,24,67,36,25,28,28,35,47,25,46,35,23,38,450,48,40,36,24,318,163,52]},{"id":"payload_16","group":"payload","title":"16 B payload","description":"Full ping-pong exchange (8 hops) carrying this payload size; each hop copies it through host and guest memory.","samples_us":[27,54,23,24,26,35,43,24,37,27,24,24,26,35,28,24,24,49,23,37,24,31,34,23,40,25,24,32,27,29,41,35,24,34,23,35,34,111,50,23,23,23,26,28,23,24,41,30,394,50,33,26,28,35,23,42,40,28,34,26]},{"id":"payload_1k","group":"payload","title":"1 KiB payload","description":"Full ping-pong exchange (8 hops) carrying this payload size; each hop copies it through host and guest memory.","samples_us":[48,44,37,49,35,51,37,33,135,50,36,81,53,37,69,47,38,45,106,37,42,82,37,36,46,39,35,46,33,60,35,47,47,49,35,48,47,44,33,46,36,46,38,46,36,43,34,47,37,47,36,35,46,31,59,37,59,46,47,34]},{"id":"payload_16k","group":"payload","title":"16 KiB payload","description":"Full ping-pong exchange (8 hops) carrying this payload size; each hop copies it through host and guest memory.","samples_us":[364,203,202,192,188,181,266,227,175,261,189,196,191,186,192,183,177,179,179,178,271,191,192,188,184,225,226,229,177,255,260,221,184,187,183,186,176,183,174,187,287,185,197,195,207,194,226,220,244,189,224,200,206,284,188,296,211,237,336,207]},{"id":"payload_256k","group":"payload","title":"256 KiB payload","description":"Full ping-pong exchange (8 hops) carrying this payload size; each hop copies it through host and guest memory.","samples_us":[3985,2624,2444,2443,3978,2460,2112,2154,2087,2290,2064,2140,1415,1291,1186,1320,1305,1270,1180,1359,1282,1180,1211,1248,1262,1182,1298,1250,1301,1380,1179,1350,1351,1308,1202,1373,1178,1194,1256,1291,1187,1220,1238,1275,1178,1295,1189,1204,1397,1256,1176,1322,1188,1178,1232,1186,1196,1262,1328,1190]},{"id":"kill","group":"lifecycle","title":"Preemptive kill","description":"kill_module on a module spinning in an infinite loop (50 ms into its call).","samples_us":[4165,9145,9123,9172,9134,8164,5130,6191,5142,5126,8142,5131,8174,5127,9163,5147,9166,6160,5041,6235]},{"id":"resp_before","group":"responsiveness","title":"Before hang","description":"Peer exchange latency with no runaway module.","samples_us":[42,32,41,24,24,38,23,35,24,36,24,38,119,36,22,23,23,37,26,41,32,64,63,59,61,40,29,36,23,35,38,26,35,26,24,34,26,24,34,26,24,37,67,48,80,66,42,29,30,45,32,29,59,46,27,38,35,39,23,45,26,27,34,23,35,24,101,24,36,120,40,36,23,26,68,25,36,43,69,24,39,104,24,24,28,24,37,98,29,37,44,45,23,24,26,24,25,31,24,39,43,22,27,24,35,24,37,25,42,24,34,23,38,24,24,26,24,26,24,24,26,38,24,36,38,25,34,25,24,23,37,23,36,22,28,23,24,36,25,36,38,24,27,34,25,24,34,25,36,22,34,28,24,24,24,25,63,22,24,24,27,24,34,25,26,25,36,23,39,22,26,24,38,28,36,22,24,27,24,24,34,26,37,23,48,25,24,34,65,39,23,36,24,27,23,34,25,36,41,44,40,26,26,28,24,953,52,25,42,29,24,29,27,25,38,30,28,24,37,37,43,23,28,39,25,37,24,24,27,24,38,31,28,37,37,24,204,39,34,28,37,23,36,29,27,45,25,40,36,23,40,22,35,27,24,35,23,43,43,36,23,25,28,28,34,26,36,38,23,36,28,31,62,34,26,36,23,29,29,24,67,36,25,28,28,35,47,25,46,35,23,38,450,48,40,36,24,318,163,52]},{"id":"resp_during","group":"responsiveness","title":"During hang","description":"Peer exchange latency while `hang` spins in an infinite loop.","samples_us":[66,29,25,24,24,25,24,24,24,24,24,24,24,24,24,24,24,24,24,56,42,26,24,24,24,24,25,24,24,24,24,24,24,24,24,24,23,24,24,29,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,24,24,25,24,24,23,24,24,24,24,24,24,24,25,25,23,24,23,24,24,23,23,24,25,24,23,24,23,24,24,23,24,24,24,24,23,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,26,24,24,23,24,24,24,24,23,24,24,24,48,23,24,24,24,24,23,61,30,25,25,45,24,24,24,24,24,24,24,23,24,24,24,24,23,24,24,24,23,23,24,24,24,24,23,24,24,24,24,24,24,24,24,24,23,24,24,24,24,24,24,24,24,24,24,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,24,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,23,24,24,23,24,24,24,23,55,24,24,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,24,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,24,24,24,23,24,44,24,24,23,24,24,24,24,51,24,24,24,24,24,24,23,24,24,24,25,24,24]},{"id":"resp_after","group":"responsiveness","title":"After kill","description":"Peer exchange latency after `hang` was killed.","samples_us":[95,67,66,66,66,66,66,66,98,61,46,35,45,35,45,35,45,35,45,35,45,35,46,35,45,35,44,35,45,35,45,34,45,34,44,34,44,34,44,35,44,35,45,35,45,34,45,34,44,34,45,34,44,35,44,35,44,35,46,35,44,63,47,34,44,82,68,66,67,66,66,66,66,66,65,66,65,66,66,66,65,66,65,65,65,66,65,67,66,66,65,70,66,65,65,65,65,66,65,66,65,65,65,65,66,65,66,66,65,65,65,65,65,66,64,65,66,65,66,65,65,65,78,66,65,108,66,65,65,65,66,66,66,65,65,65,65,65,65,65,66,65,65,66,65,65,64,66,65,65,66,65,65,65,65,65,66,65,65,65,65,65,66,65,66,66,66,65,106,66,66,66,66,66,66,66,72,66,66,65,66,77,66,65,108,81,66,65,66,65,65,66,66,65,65,65,66,64,65,66,66,66,66,65,65,65,66,65,65,80,57,65,65,65,65,66,65,65,65,65,65,68,66,65,65,65,65,66,66,65,66,65,67,66,65,66,65,66,66,70,78,66,66,126,65,59,66,65,66,67,67,63,57,54,53,55,54,58,66,65,65,66,65,66,65,65,65,146,54,69,66,65,110,66,65,65,66,69,66,66,66,66,65,144,60,63,66,94,68,66,66,66,66,66,66,66,65,153,58,79]}],"scalars":[{"name":"Exchanges / second","value":134038.249,"unit":"ex/s"},{"name":"Messages / second","value":439109.305,"unit":"msg/s"},{"name":"Throughput run duration","value":7.461,"unit":"ms"},{"name":"Messages delivered in run","value":3276.000,"unit":"msgs"}],"modules":[{"id":"hang","state":"Killed","received":1,"sent":0,"busy_us":66765,"memory_bytes":1179648,"peak_memory_bytes":1179648,"wasm_bytes":17540},{"id":"ping","state":"Stopped","received":6778,"sent":6778,"busy_us":32456,"memory_bytes":1835008,"peak_memory_bytes":1835008,"wasm_bytes":23207},{"id":"pong","state":"Stopped","received":4618,"sent":4618,"busy_us":85907,"memory_bytes":2424832,"peak_memory_bytes":2424832,"wasm_bytes":20457},{"id":"tmp","state":"Stopped","received":0,"sent":0,"busy_us":0,"memory_bytes":1114112,"peak_memory_bytes":1114112,"wasm_bytes":23207}],"timeline":[{"t":0,"rss_kb":5748,"cpu_ms":110,"threads":4,"mods":{}},{"t":51,"rss_kb":12916,"cpu_ms":200,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":102,"rss_kb":13548,"cpu_ms":300,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":153,"rss_kb":13464,"cpu_ms":400,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":204,"rss_kb":13596,"cpu_ms":490,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":255,"rss_kb":13228,"cpu_ms":580,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":306,"rss_kb":13120,"cpu_ms":680,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":356,"rss_kb":13676,"cpu_ms":780,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":408,"rss_kb":13792,"cpu_ms":880,"threads":7,"mods":{"tmp":[0,1114112,"Stopped"]}},{"t":459,"rss_kb":13516,"cpu_ms":960,"threads":7,"mods":{"ping":[1125,1179648,"Running"],"pong":[956,1179648,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":510,"rss_kb":42892,"cpu_ms":1010,"threads":7,"mods":{"ping":[14816,1835008,"Running"],"pong":[25549,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":561,"rss_kb":50532,"cpu_ms":1070,"threads":7,"mods":{"ping":[19917,1835008,"Running"],"pong":[65613,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":612,"rss_kb":50360,"cpu_ms":1130,"threads":7,"mods":{"hang":[14178,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":664,"rss_kb":50736,"cpu_ms":1190,"threads":7,"mods":{"hang":[9630,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":717,"rss_kb":50648,"cpu_ms":1240,"threads":7,"mods":{"hang":[60026,1179648,"Killed"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":768,"rss_kb":50808,"cpu_ms":1300,"threads":7,"mods":{"hang":[39864,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":819,"rss_kb":50808,"cpu_ms":1360,"threads":7,"mods":{"hang":[19712,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":871,"rss_kb":50812,"cpu_ms":1420,"threads":7,"mods":{"hang":[29,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":922,"rss_kb":50812,"cpu_ms":1470,"threads":7,"mods":{"hang":[49918,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":973,"rss_kb":50904,"cpu_ms":1530,"threads":7,"mods":{"hang":[29210,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1024,"rss_kb":50904,"cpu_ms":1590,"threads":7,"mods":{"hang":[6154,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1075,"rss_kb":50816,"cpu_ms":1650,"threads":7,"mods":{"hang":[56613,1179648,"Killed"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1125,"rss_kb":51124,"cpu_ms":1710,"threads":7,"mods":{"hang":[36208,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1177,"rss_kb":51148,"cpu_ms":1780,"threads":7,"mods":{"hang":[16427,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1227,"rss_kb":51148,"cpu_ms":1840,"threads":7,"mods":{"hang":[62,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1279,"rss_kb":51148,"cpu_ms":1890,"threads":7,"mods":{"hang":[46434,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1330,"rss_kb":51148,"cpu_ms":1950,"threads":7,"mods":{"hang":[29226,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1380,"rss_kb":50896,"cpu_ms":2020,"threads":7,"mods":{"hang":[6135,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1432,"rss_kb":50856,"cpu_ms":2080,"threads":7,"mods":{"hang":[56603,1179648,"Killed"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1483,"rss_kb":50512,"cpu_ms":2130,"threads":7,"mods":{"hang":[38163,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1535,"rss_kb":50512,"cpu_ms":2190,"threads":7,"mods":{"hang":[16193,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1586,"rss_kb":50328,"cpu_ms":2270,"threads":7,"mods":{"hang":[54,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1636,"rss_kb":50328,"cpu_ms":2320,"threads":7,"mods":{"hang":[49338,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1688,"rss_kb":50396,"cpu_ms":2380,"threads":7,"mods":{"hang":[26239,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1738,"rss_kb":50396,"cpu_ms":2440,"threads":7,"mods":{"hang":[9138,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1790,"rss_kb":50308,"cpu_ms":2500,"threads":7,"mods":{"hang":[59689,1179648,"Killed"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1840,"rss_kb":50520,"cpu_ms":2560,"threads":7,"mods":{"hang":[36229,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1892,"rss_kb":50348,"cpu_ms":2630,"threads":7,"mods":{"hang":[15984,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1943,"rss_kb":50440,"cpu_ms":2690,"threads":7,"mods":{"hang":[50,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":1995,"rss_kb":50452,"cpu_ms":2740,"threads":7,"mods":{"hang":[46471,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2046,"rss_kb":50452,"cpu_ms":2800,"threads":7,"mods":{"hang":[26410,1179648,"Running"],"ping":[21061,1835008,"Running"],"pong":[79099,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2097,"rss_kb":50364,"cpu_ms":2860,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[28558,1835008,"Running"],"pong":[84179,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2148,"rss_kb":50364,"cpu_ms":2880,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[32456,1835008,"Running"],"pong":[85907,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2200,"rss_kb":50364,"cpu_ms":2880,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[32456,1835008,"Running"],"pong":[85907,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2251,"rss_kb":50364,"cpu_ms":2880,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[32456,1835008,"Running"],"pong":[85907,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2302,"rss_kb":50364,"cpu_ms":2880,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[32456,1835008,"Running"],"pong":[85907,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2352,"rss_kb":50364,"cpu_ms":2880,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[32456,1835008,"Running"],"pong":[85907,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}},{"t":2404,"rss_kb":50364,"cpu_ms":2880,"threads":7,"mods":{"hang":[66765,1179648,"Killed"],"ping":[32456,1835008,"Running"],"pong":[85907,2424832,"Running"],"tmp":[0,1114112,"Stopped"]}}],"phases":[{"name":"spawn/stop cycles","t":0},{"name":"baseline exchanges","t":456},{"name":"payload sizes","t":469},{"name":"kill loop","t":578},{"name":"peers while hang spins","t":2000},{"name":"peers after kill","t":2081},{"name":"throughput burst","t":2100},{"name":"idle","t":2107}],"process":{"rss_kb":48880,"peak_rss_kb":51172,"cpu_ms":2880,"threads":7,"wall_ms":2408}}</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const COLORS = ["#58a6ff","#3fb950","#f0883e","#bc8cff","#f85149","#d29922","#39c5cf","#ff7eb6"];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+/* ---------- formatting & stats ---------- */
+const fmtUs = us => us < 1000 ? us.toFixed(us < 10 ? 1 : 0) + " µs" : us < 1e6 ? (us/1e3).toFixed(us < 1e4 ? 2 : 1) + " ms" : (us/1e6).toFixed(2) + " s";
+const fmtBytes = b => b < 1024 ? b + " B" : b < 1048576 ? (b/1024).toFixed(1) + " KiB" : (b/1048576).toFixed(1) + " MiB";
+const fmtKb = kb => fmtBytes(kb * 1024);
+const fmtNum = n => n >= 100 ? Math.round(n).toLocaleString() : n.toFixed(1);
+function stats(a) {
+  const s = [...a].sort((x, y) => x - y), n = s.length;
+  const pct = p => { const i = (n - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
+  const mean = s.reduce((x, y) => x + y, 0) / n;
+  const sd = Math.sqrt(s.reduce((x, y) => x + (y - mean) ** 2, 0) / n);
+  return { n, min: s[0], mean, p50: pct(.5), p90: pct(.9), p95: pct(.95), p99: pct(.99), max: s[n - 1], sd, sorted: s };
+}
+D.series.forEach(s => s.st = stats(s.samples_us));
+const S = id => D.series.find(s => s.id === id);
+const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+/* ---------- canvas chart helper ---------- */
+function chart(canvas, draw) {
+  const st = { x: null };
+  const render = () => {
+    const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const c = canvas.getContext("2d"); c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, w, h);
+    draw(c, w, h, st.x);
+  };
+  const move = e => { const r = canvas.getBoundingClientRect(); st.x = e.clientX - r.left; render(); };
+  canvas.addEventListener("pointerdown", move);
+  canvas.addEventListener("pointermove", move);
+  canvas.addEventListener("pointerleave", () => { st.x = null; render(); });
+  new ResizeObserver(render).observe(canvas);
+  return render;
+}
+
+/* Generic XY plot. o: {lines:[{name,color,pts:[[x,y]],step}], bars:[[x0,x1,y]], xFmt,yFmt,logY,logX,bands} */
+function plot(c, w, h, hx, o) {
+  const m = { l: 52, r: 10, t: 12, b: 28 }, pw = w - m.l - m.r, ph = h - m.t - m.b;
+  const fg = css("--fg"), mute = css("--mute"), line = css("--line");
+  const all = o.bars ? o.bars.map(b => [b[0], b[2]]).concat(o.bars.map(b => [b[1], 0])) : o.lines.flatMap(l => l.pts);
+  if (!all.length) return;
+  let x0 = Math.min(...all.map(p => p[0])), x1 = Math.max(...all.map(p => p[0]));
+  let y0 = o.logY ? Math.max(Math.min(...all.map(p => p[1]).filter(v => v > 0)), 1e-9) : 0, y1 = Math.max(...all.map(p => p[1]));
+  if (o.xMax != null) x1 = o.xMax;
+  if (x0 === x1) x1 = x0 + 1; if (y0 >= y1) y1 = y0 * 2 || 1;
+  const lx = o.logX ? Math.log10 : v => v, ly = o.logY ? v => Math.log10(Math.max(v, y0)) : v => v;
+  if (o.logX) x0 = Math.max(x0, 1e-9);
+  const X = v => m.l + (lx(v) - lx(x0)) / (lx(x1) - lx(x0)) * pw;
+  const Y = v => m.t + ph - (ly(v) - ly(y0)) / (ly(y1) - ly(y0)) * ph;
+  c.font = "11px system-ui"; c.lineWidth = 1;
+  // grid
+  c.fillStyle = mute; c.strokeStyle = line; c.textAlign = "right"; c.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const v = o.logY ? 10 ** (ly(y0) + (ly(y1) - ly(y0)) * i / 4) : y0 + (y1 - y0) * i / 4, y = Y(v);
+    c.beginPath(); c.moveTo(m.l, y); c.lineTo(w - m.r, y); c.stroke(); c.fillText(o.yFmt(v), m.l - 6, y);
+  }
+  c.textAlign = "center"; c.textBaseline = "top";
+  const xTicks = o.xTicks || Array.from({ length: 5 }, (_, i) => o.logX ? 10 ** (lx(x0) + (lx(x1) - lx(x0)) * i / 4) : x0 + (x1 - x0) * i / 4);
+  for (const v of xTicks) {
+    c.fillText(o.xFmt(v), Math.min(Math.max(X(v), m.l + 18), w - m.r - 18), h - m.b + 6);
+  }
+  // phase bands
+  (o.bands || []).forEach((b, i) => {
+    const a = Math.max(X(b.t0), m.l), z = Math.min(X(b.t1), w - m.r);
+    if (z <= a) return;
+    c.fillStyle = i % 2 ? "rgba(128,128,128,.10)" : "rgba(128,128,128,.03)"; c.fillRect(a, m.t, z - a, ph);
+    c.fillStyle = mute; c.textAlign = "center"; c.textBaseline = "top";
+    if (z - a > 12) c.fillText(String(i + 1), (a + z) / 2, m.t + 2);
+  });
+  if (o.bars) {
+    c.fillStyle = o.color || COLORS[0];
+    o.bars.forEach(b => { const a = X(b[0]), z = X(b[1]), y = Y(Math.max(b[2], o.logY ? y0 : 0)); c.fillRect(a + .5, y, Math.max(z - a - 1, 1), m.t + ph - y); });
+    if (hx != null) {
+      const v = x0 + (hx - m.l) / pw * (x1 - x0);
+      const b = o.bars.find(b => v >= b[0] && v < b[1]);
+      if (b) tip(c, w, hx, m, [`${o.xFmt(b[0])} – ${o.xFmt(b[1])}`, `${b[2]} sample${b[2] === 1 ? "" : "s"}`]);
+    }
+    return;
+  }
+  o.lines.forEach(l => {
+    c.strokeStyle = l.color; c.lineWidth = 2; c.beginPath();
+    l.pts.forEach((p, i) => {
+      const x = X(p[0]), y = Y(p[1]);
+      if (i === 0) c.moveTo(x, y); else { if (l.step) c.lineTo(x, c.__y); c.lineTo(x, y); }
+      c.__y = y;
+    });
+    c.stroke();
+    if (l.dots) { c.fillStyle = l.color; l.pts.forEach(p => { c.beginPath(); c.arc(X(p[0]), Y(p[1]), 3, 0, 7); c.fill(); }); }
+  });
+  if (hx != null && hx >= m.l && hx <= w - m.r) {
+    const v = lx(x0) + (hx - m.l) / pw * (lx(x1) - lx(x0)), xv = o.logX ? 10 ** v : v;
+    c.strokeStyle = fg; c.lineWidth = 1; c.beginPath(); c.moveTo(hx, m.t); c.lineTo(hx, m.t + ph); c.stroke();
+    const rows = [o.xFmt(xv)];
+    o.lines.forEach(l => {
+      let best = l.pts[0]; for (const p of l.pts) if (Math.abs(p[0] - xv) < Math.abs(best[0] - xv)) best = p;
+      rows.push(`${l.name}: ${o.yFmt(best[1])}`);
+      c.fillStyle = l.color; c.beginPath(); c.arc(X(best[0]), Y(best[1]), 4, 0, 7); c.fill();
+    });
+    tip(c, w, hx, m, rows);
+  }
+}
+function tip(c, w, hx, m, rows) {
+  c.font = "12px system-ui"; const tw = Math.max(...rows.map(r => c.measureText(r).width)) + 16, th = rows.length * 16 + 8;
+  let x = hx + 10; if (x + tw > w - 4) x = hx - tw - 10; x = Math.max(x, 4);
+  c.fillStyle = css("--card"); c.strokeStyle = css("--line"); c.lineWidth = 1;
+  c.beginPath(); c.roundRect(x, m.t + 14, tw, th, 6); c.fill(); c.stroke();
+  c.fillStyle = css("--fg"); c.textAlign = "left"; c.textBaseline = "top";
+  rows.forEach((r, i) => c.fillText(r, x + 8, m.t + 18 + i * 16));
+}
+const legend = (el, items) => $(el).innerHTML = items.map(([n, c]) => `<span><i style="background:${c}"></i>${esc(n)}</span>`).join("");
+const table = (el, head, rows) => {
+  $(el).innerHTML = "<thead><tr>" + head.map((h, i) => `<th data-i="${i}">${h}</th>`).join("") + "</tr></thead><tbody>" +
+    rows.map(r => "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody>";
+};
+
+/* ---------- header, KPIs, insights ---------- */
+const when = new Date(D.meta.generated_unix * 1000).toLocaleString();
+$("meta").textContent = `${D.meta.os}/${D.meta.arch} · ${D.meta.cpus} CPUs · epoch tick ${D.meta.epoch_ms} ms · generated ${when}`;
+const sc = n => (D.scalars.find(s => s.name.startsWith(n)) || { value: 0 }).value;
+const rt = S("roundtrip").st, kill = S("kill").st, spawn = S("spawn").st;
+const dur = S("resp_during").st, bef = S("resp_before").st, aft = S("resp_after").st;
+const kpis = [
+  ["Exchange p50", fmtUs(rt.p50), `p99 ${fmtUs(rt.p99)}`],
+  ["Per-hop latency (est.)", fmtUs(rt.p50 / 8), "p50 / 8 routed hops"],
+  ["Kill runaway p50", fmtUs(kill.p50), `max ${fmtUs(kill.max)}`],
+  ["Spawn p50", fmtUs(spawn.p50), "read+compile+instantiate"],
+  ["Throughput", fmtNum(sc("Messages / second")) + " msg/s", fmtNum(sc("Exchanges / second")) + " exchanges/s"],
+  ["Peak RSS", fmtKb(D.process.peak_rss_kb), `${D.process.threads} threads at end`],
+  ["Total CPU time", (D.process.cpu_ms / 1000).toFixed(2) + " s", `over ${(D.process.wall_ms / 1000).toFixed(1)} s wall`],
+];
+$("kpis").innerHTML = kpis.map(k => `<div class="kpi"><span>${k[0]}</span><b>${k[1]}</b><span>${k[2]}</span></div>`).join("");
+const ratio = dur.p50 / bef.p50;
+const hang = D.modules.find(m => m.id === "hang");
+$("insights").innerHTML = [
+  `A full 8-message ping-pong exchange takes <b>${fmtUs(rt.p50)}</b> at the median (<b>${fmtUs(rt.p99)}</b> p99), roughly ${fmtUs(rt.p50 / 8)} per routed hop including the Wasm call.`,
+  `Peers stay responsive while a module spins in an infinite loop: median exchange latency is ${fmtUs(dur.p50)} during the hang vs ${fmtUs(bef.p50)} before (<b>${ratio.toFixed(2)}×</b>, ${ratio <= 1.5 ? "no meaningful slowdown" : "some slowdown"}), and ${fmtUs(aft.p50)} after the kill.`,
+  `A runaway module is preempted in <b>${fmtUs(kill.p50)}</b> (p50) / ${fmtUs(kill.max)} (max), far below the 2 s requirement.`,
+  hang ? `The last <code>hang</code> instance burned ${fmtUs(hang.busy_us)} of guest time before being killed and held ${fmtBytes(hang.peak_memory_bytes)} of linear memory.` : "",
+  `Process peak RSS was ${fmtKb(D.process.peak_rss_kb)}; sandboxed guests use ${D.modules.map(m => `${m.id} ${fmtBytes(m.peak_memory_bytes)}`).join(", ")} of linear memory.`,
+].filter(Boolean).map(t => `<li>${t}</li>`).join("");
+
+/* ---------- latency explorer ---------- */
+let cur = "roundtrip", view = "hist";
+const groups = [...new Set(D.series.map(s => s.group))];
+$("seriesChips").innerHTML = D.series.map(s => `<button class="chip" data-id="${s.id}" aria-pressed="${s.id === cur}">${esc(s.title)}</button>`).join("");
+$("viewTabs").innerHTML = [["hist", "Histogram"], ["seq", "Sequence"], ["cdf", "CDF"]].map(([v, t]) => `<button class="tab" data-v="${v}" aria-pressed="${v === view}">${t}</button>`).join(" ");
+const unitFmt = v => fmtUs(v);
+const redrawLat = chart($("latCanvas"), (c, w, h, hx) => {
+  const s = S(cur), log = $("logScale").checked;
+  if (view === "hist") {
+    const n = +$("bins").value, st = s.st, lo = st.min, hi = st.max === st.min ? st.min + 1 : st.max, bw = (hi - lo) / n;
+    const bars = Array.from({ length: n }, (_, i) => [lo + i * bw, lo + (i + 1) * bw, 0]);
+    st.sorted.forEach(v => bars[Math.min(Math.floor((v - lo) / bw), n - 1)][2]++);
+    plot(c, w, h, hx, { bars, xFmt: unitFmt, yFmt: v => Math.round(v), logY: log });
+  } else if (view === "seq") {
+    plot(c, w, h, hx, { lines: [{ name: "latency", color: COLORS[0], pts: s.samples_us.map((v, i) => [i + 1, v]) }], xFmt: v => "#" + Math.round(v), yFmt: unitFmt, logY: log });
+  } else {
+    plot(c, w, h, hx, { lines: [{ name: "CDF", color: COLORS[0], pts: s.st.sorted.map((v, i) => [v, (i + 1) / s.st.n * 100]) }], xFmt: unitFmt, yFmt: v => v.toFixed(0) + "%", logX: log });
+  }
+});
+function drawStats() {
+  $("seriesDesc").textContent = S(cur).description;
+  $("binsLabel").style.display = view === "hist" ? "" : "none";
+  table("statsTable", ["Series", "n", "min", "mean", "p50", "p90", "p95", "p99", "max", "σ"],
+    D.series.map(s => { const t = s.st; return [`<b style="color:${s.id === cur ? "var(--acc)" : "inherit"}">${esc(s.title)}</b>`, t.n, ...["min", "mean", "p50", "p90", "p95", "p99", "max", "sd"].map(k => fmtUs(t[k]))]; }));
+}
+$("seriesChips").onclick = e => { const b = e.target.closest("button"); if (!b) return; cur = b.dataset.id; document.querySelectorAll("#seriesChips .chip").forEach(x => x.setAttribute("aria-pressed", x === b)); drawStats(); redrawLat(); };
+$("viewTabs").onclick = e => { const b = e.target.closest("button"); if (!b) return; view = b.dataset.v; document.querySelectorAll("#viewTabs .tab").forEach(x => x.setAttribute("aria-pressed", x === b)); drawStats(); redrawLat(); };
+$("logScale").onchange = $("bins").oninput = () => redrawLat();
+drawStats();
+
+/* ---------- compare ---------- */
+const respIds = [["resp_before", "Before hang", COLORS[1]], ["resp_during", "During hang", COLORS[4]], ["resp_after", "After kill", COLORS[0]]];
+chart($("respCanvas"), (c, w, h, hx) => plot(c, w, h, hx, {
+  lines: respIds.map(([id, name, color]) => ({ name, color, pts: S(id).st.sorted.map((v, i) => [v, (i + 1) / S(id).st.n * 100]) })),
+  xFmt: unitFmt, yFmt: v => v.toFixed(0) + "%", logX: true
+}));
+legend("respLegend", respIds.map(([, n, c]) => [n, c]));
+const sizes = [["payload_16", 16], ["payload_1k", 1024], ["payload_16k", 16384], ["payload_256k", 262144]];
+chart($("payloadCanvas"), (c, w, h, hx) => plot(c, w, h, hx, {
+  lines: [["p50", COLORS[1]], ["p99", COLORS[4]]].map(([k, color]) => ({ name: k, color, dots: true, pts: sizes.map(([id, b]) => [b, S(id).st[k]]) })),
+  xFmt: fmtBytes, xTicks: sizes.map(s => s[1]), yFmt: unitFmt, logX: true, logY: true
+}));
+legend("payloadLegend", [["p50", COLORS[1]], ["p99", COLORS[4]]]);
+
+/* ---------- resources over time ---------- */
+const T = D.timeline, t0 = T.length ? T[0].t : 0;
+const bands = D.phases.map((p, i) => ({ name: p.name, t0: (p.t - t0) / 1000, t1: ((D.phases[i + 1] ? D.phases[i + 1].t : T[T.length - 1].t) - t0) / 1000 }));
+const modIds = [...new Set(T.flatMap(s => Object.keys(s.mods)))];
+const modColor = id => COLORS[(modIds.indexOf(id) + 1) % COLORS.length];
+function rates(get) { // per-sample CPU % from a monotonic counter
+  return T.slice(1).map((s, i) => { const dt = s.t - T[i].t; return dt > 0 ? [(s.t - t0) / 1000, Math.max(get(s) - get(T[i]), 0) / dt * 100] : null; }).filter(Boolean);
+}
+const resViews = {
+  cpu: { label: "Process CPU %", lines: () => [{ name: "process", color: COLORS[0], pts: rates(s => s.cpu_ms) }], yFmt: v => v.toFixed(0) + "%" },
+  mcpu: { label: "Module CPU %", lines: () => modIds.map(id => ({ name: id, color: modColor(id), pts: rates(s => s.mods[id] ? s.mods[id][0] / 1000 : 0) })), yFmt: v => v.toFixed(0) + "%" },
+  rss: { label: "Process RSS", lines: () => [{ name: "RSS", color: COLORS[2], pts: T.map(s => [(s.t - t0) / 1000, s.rss_kb * 1024]) }], yFmt: fmtBytes },
+  mmem: { label: "Module memory", lines: () => modIds.map(id => ({ name: id, color: modColor(id), pts: T.map(s => [(s.t - t0) / 1000, s.mods[id] ? s.mods[id][1] : 0]) })), yFmt: fmtBytes },
+  thr: { label: "Threads", lines: () => [{ name: "threads", color: COLORS[3], pts: T.map(s => [(s.t - t0) / 1000, s.threads]) }], yFmt: v => Math.round(v) },
+};
+let resView = "cpu";
+$("resTabs").innerHTML = Object.entries(resViews).map(([k, v]) => `<button class="tab" data-v="${k}" aria-pressed="${k === resView}">${v.label}</button>`).join("");
+const redrawRes = chart($("resCanvas"), (c, w, h, hx) => {
+  const v = resViews[resView], lines = v.lines();
+  plot(c, w, h, hx, { lines, bands, xFmt: x => x.toFixed(1) + "s", yFmt: v.yFmt });
+  legend("resLegend", lines.map(l => [l.name, l.color]));
+});
+$("resTabs").onclick = e => { const b = e.target.closest("button"); if (!b) return; resView = b.dataset.v; document.querySelectorAll("#resTabs .tab").forEach(x => x.setAttribute("aria-pressed", x === b)); redrawRes(); };
+$("phaseLegend").innerHTML = "Phases: " + bands.map((b, i) => `<b>${i + 1}</b> ${esc(b.name)}`).join(" · ");
+table("phaseTable", ["#", "Phase", "Duration", "Process CPU", "Avg RSS", "Max RSS"], bands.map((b, i) => {
+  const at = x => (x - t0) / 1000;
+  const a = T.filter(s => at(s.t) >= b.t0 && at(s.t) <= b.t1);
+  // bracket the phase with the nearest samples outside it so short phases still get a CPU figure
+  const lo = [...T].reverse().find(s => at(s.t) <= b.t0) || T[0], hi = T.find(s => at(s.t) >= b.t1) || T[T.length - 1];
+  if (!a.length || hi.t - lo.t < 100) return [i + 1, esc(b.name), (b.t1 - b.t0).toFixed(2) + " s", "–", "–", "–"];
+  const cpu = (hi.cpu_ms - lo.cpu_ms) / (hi.t - lo.t) * 100;
+  return [i + 1, esc(b.name), (b.t1 - b.t0).toFixed(2) + " s", cpu.toFixed(0) + "%", fmtKb(a.reduce((x, s) => x + s.rss_kb, 0) / a.length), fmtKb(Math.max(...a.map(s => s.rss_kb)))];
+}));
+
+/* ---------- module + raw tables ---------- */
+table("modTable", ["Module", "State", "Wasm size", "Memory", "Peak memory", "Busy", "Received", "Sent", "Busy / msg"],
+  D.modules.map(m => [`<b>${esc(m.id)}</b>`, `<span class="pill ${m.state}">${m.state}</span>`, fmtBytes(m.wasm_bytes), fmtBytes(m.memory_bytes), fmtBytes(m.peak_memory_bytes), fmtUs(m.busy_us), m.received, m.sent, m.received ? fmtUs(m.busy_us / m.received) : "–"]));
+table("allTable", ["Measurement", "Value"], [
+  ...D.scalars.map(s => [esc(s.name), `${fmtNum(s.value)} ${esc(s.unit)}`]),
+  ["Process peak RSS", fmtKb(D.process.peak_rss_kb)], ["Process final RSS", fmtKb(D.process.rss_kb)], ["Process CPU time", D.process.cpu_ms + " ms"],
+  ...D.series.map(s => [`${esc(s.title)} (p50 / p99)`, `${fmtUs(s.st.p50)} / ${fmtUs(s.st.p99)}`]),
+]);
+$("dl").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(D, null, 1)], { type: "application/json" })); a.download = "wasm-host-report.json"; a.click(); };
+</script>
+</body>
+</html>

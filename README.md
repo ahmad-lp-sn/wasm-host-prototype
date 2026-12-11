@@ -14,3 +14,14 @@ Guest ABI: import `host.send_message(to_ptr, to_len, kind_ptr, kind_len, payload
 (0 ok, -1 unknown recipient, -2 inbox full, -3 inbox closed, -4 bad args); export `memory`,
 `alloc(len) -> ptr` and `handle_message(ptr, from_len, kind_len, payload_len) -> i32`, where the
 buffer at `ptr` holds `from ++ kind ++ payload`.
+
+## Experiment report
+
+`report/report.html` is a self-contained, mobile-friendly interactive report (latency histograms /
+CDFs, responsiveness during a runaway module, payload scaling, throughput, CPU and RAM over time,
+per-module accounting). Open it directly in a browser. Regenerate it with:
+
+```sh
+./scripts/build-wasm.sh
+cargo run --release -p host --bin experiment   # writes report/report.html (template: report/template.html)
+```

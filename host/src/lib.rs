@@ -1,5 +1,26 @@
 //! Async Wasm micro-service host: sandboxed modules, message router and supervisor.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Silences the `[ROUTER]`/`[SANDBOX]`/`[SUPERVISOR]` log lines (used by benchmarks).
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+macro_rules! log {
+    ($($arg:tt)*) => {
+        if !$crate::is_quiet() {
+            println!($($arg)*);
+        }
+    };
+}
+
 pub mod router;
 pub mod sandbox;
 pub mod supervisor;

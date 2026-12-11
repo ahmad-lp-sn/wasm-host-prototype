@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Wasm Host Prototype – Experiment Report</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--mute:#8b949e;--acc:#58a6ff;--good:#3fb950;--bad:#f85149;--warn:#d29922;--r:12px}
+@media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--card:#fff;--line:#d0d7de;--fg:#1f2328;--mute:#59636e;--acc:#0969da}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+main{max-width:1100px;margin:0 auto;padding:12px}
+h1{font-size:1.45rem;margin:.6rem 0 .1rem}
+h2{font-size:1.15rem;margin:0 0 .6rem}
+p.sub,.mute{color:var(--mute)}
+p.sub{margin:.1rem 0 .8rem;font-size:.9rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin:14px 0}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.kpi{border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.kpi b{display:block;font-size:1.35rem;line-height:1.2}
+.kpi span{font-size:.78rem;color:var(--mute)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.chip,.tab,button,select{font:inherit;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:999px;padding:6px 12px;cursor:pointer;min-height:36px}
+.chip[aria-pressed=true],.tab[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+select{border-radius:8px;background:var(--card)}
+label{display:inline-flex;gap:6px;align-items:center;font-size:.9rem}
+input[type=range]{accent-color:var(--acc);max-width:160px}
+canvas{width:100%;height:280px;display:block;touch-action:pan-y;border-radius:8px}
+.tbl{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%;font-size:.85rem;white-space:nowrap}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right}
+th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:var(--card)}
+th{color:var(--mute);font-weight:600;cursor:pointer;user-select:none}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:.82rem;margin-top:6px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+.desc{font-size:.88rem;color:var(--mute);margin:.2rem 0 .6rem}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.75rem;border:1px solid var(--line)}
+.Running{color:var(--good)}.Killed{color:var(--bad)}.Stopped{color:var(--mute)}.Faulted{color:var(--warn)}
+.insights li{margin:.35rem 0}
+footer{color:var(--mute);font-size:.8rem;text-align:center;padding:10px 0 24px}
+@media (min-width:700px){canvas{height:340px}main{padding:20px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Wasm Host Prototype – Experiment Report</h1>
+<p class="sub" id="meta"></p>
+
+<section><h2>Highlights</h2><div class="grid" id="kpis"></div><ul class="insights" id="insights"></ul></section>
+
+<section>
+  <h2>Latency explorer</h2>
+  <div class="row" id="seriesChips"></div>
+  <div class="desc" id="seriesDesc"></div>
+  <div class="row">
+    <span id="viewTabs"></span>
+    <label><input type="checkbox" id="logScale"> log scale</label>
+    <label id="binsLabel">bins <input type="range" id="bins" min="5" max="80" value="30"></label>
+  </div>
+  <canvas id="latCanvas"></canvas>
+  <div class="tbl"><table id="statsTable"></table></div>
+</section>
+
+<section>
+  <h2>Compare</h2>
+  <p class="desc">Tap a canvas to inspect values. Peer latency before / during / after a runaway module, and how latency scales with payload size.</p>
+  <div class="row"><b>Responsiveness (CDF)</b></div>
+  <canvas id="respCanvas"></canvas>
+  <div class="legend" id="respLegend"></div>
+  <div class="row"><b>Payload size vs exchange latency (p50 / p99)</b></div>
+  <canvas id="payloadCanvas"></canvas>
+  <div class="legend" id="payloadLegend"></div>
+</section>
+
+<section>
+  <h2>CPU &amp; memory over time</h2>
+  <div class="row" id="resTabs"></div>
+  <canvas id="resCanvas"></canvas>
+  <div class="legend" id="resLegend"></div>
+  <div class="desc" id="phaseLegend"></div>
+  <div class="tbl"><table id="phaseTable"></table></div>
+</section>
+
+<section>
+  <h2>Per-module accounting</h2>
+  <p class="desc">Busy = wall-clock time spent inside guest calls (updated every epoch tick, so a spinning module shows ~100% CPU). Memory is the guest's linear memory. Counters reset when a module id is respawned; the table shows the last instance.</p>
+  <div class="tbl"><table id="modTable"></table></div>
+</section>
+
+<section>
+  <h2>All measurements</h2>
+  <div class="tbl"><table id="allTable"></table></div>
+  <div class="row"><button id="dl">Download raw JSON</button></div>
+</section>
+
+<footer>Generated by <code>cargo run --release -p host --bin experiment</code></footer>
+</main>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const COLORS = ["#58a6ff","#3fb950","#f0883e","#bc8cff","#f85149","#d29922","#39c5cf","#ff7eb6"];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+/* ---------- formatting & stats ---------- */
+const fmtUs = us => us < 1000 ? us.toFixed(us < 10 ? 1 : 0) + " µs" : us < 1e6 ? (us/1e3).toFixed(us < 1e4 ? 2 : 1) + " ms" : (us/1e6).toFixed(2) + " s";
+const fmtBytes = b => b < 1024 ? b + " B" : b < 1048576 ? (b/1024).toFixed(1) + " KiB" : (b/1048576).toFixed(1) + " MiB";
+const fmtKb = kb => fmtBytes(kb * 1024);
+const fmtNum = n => n >= 100 ? Math.round(n).toLocaleString() : n.toFixed(1);
+function stats(a) {
+  const s = [...a].sort((x, y) => x - y), n = s.length;
+  const pct = p => { const i = (n - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
+  const mean = s.reduce((x, y) => x + y, 0) / n;
+  const sd = Math.sqrt(s.reduce((x, y) => x + (y - mean) ** 2, 0) / n);
+  return { n, min: s[0], mean, p50: pct(.5), p90: pct(.9), p95: pct(.95), p99: pct(.99), max: s[n - 1], sd, sorted: s };
+}
+D.series.forEach(s => s.st = stats(s.samples_us));
+const S = id => D.series.find(s => s.id === id);
+const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+/* ---------- canvas chart helper ---------- */
+function chart(canvas, draw) {
+  const st = { x: null };
+  const render = () => {
+    const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    const c = canvas.getContext("2d"); c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, w, h);
+    draw(c, w, h, st.x);
+  };
+  const move = e => { const r = canvas.getBoundingClientRect(); st.x = e.clientX - r.left; render(); };
+  canvas.addEventListener("pointerdown", move);
+  canvas.addEventListener("pointermove", move);
+  canvas.addEventListener("pointerleave", () => { st.x = null; render(); });
+  new ResizeObserver(render).observe(canvas);
+  return render;
+}
+
+/* Generic XY plot. o: {lines:[{name,color,pts:[[x,y]],step}], bars:[[x0,x1,y]], xFmt,yFmt,logY,logX,bands} */
+function plot(c, w, h, hx, o) {
+  const m = { l: 52, r: 10, t: 12, b: 28 }, pw = w - m.l - m.r, ph = h - m.t - m.b;
+  const fg = css("--fg"), mute = css("--mute"), line = css("--line");
+  const all = o.bars ? o.bars.map(b => [b[0], b[2]]).concat(o.bars.map(b => [b[1], 0])) : o.lines.flatMap(l => l.pts);
+  if (!all.length) return;
+  let x0 = Math.min(...all.map(p => p[0])), x1 = Math.max(...all.map(p => p[0]));
+  let y0 = o.logY ? Math.max(Math.min(...all.map(p => p[1]).filter(v => v > 0)), 1e-9) : 0, y1 = Math.max(...all.map(p => p[1]));
+  if (o.xMax != null) x1 = o.xMax;
+  if (x0 === x1) x1 = x0 + 1; if (y0 >= y1) y1 = y0 * 2 || 1;
+  const lx = o.logX ? Math.log10 : v => v, ly = o.logY ? v => Math.log10(Math.max(v, y0)) : v => v;
+  if (o.logX) x0 = Math.max(x0, 1e-9);
+  const X = v => m.l + (lx(v) - lx(x0)) / (lx(x1) - lx(x0)) * pw;
+  const Y = v => m.t + ph - (ly(v) - ly(y0)) / (ly(y1) - ly(y0)) * ph;
+  c.font = "11px system-ui"; c.lineWidth = 1;
+  // grid
+  c.fillStyle = mute; c.strokeStyle = line; c.textAlign = "right"; c.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const v = o.logY ? 10 ** (ly(y0) + (ly(y1) - ly(y0)) * i / 4) : y0 + (y1 - y0) * i / 4, y = Y(v);
+    c.beginPath(); c.moveTo(m.l, y); c.lineTo(w - m.r, y); c.stroke(); c.fillText(o.yFmt(v), m.l - 6, y);
+  }
+  c.textAlign = "center"; c.textBaseline = "top";
+  const xTicks = o.xTicks || Array.from({ length: 5 }, (_, i) => o.logX ? 10 ** (lx(x0) + (lx(x1) - lx(x0)) * i / 4) : x0 + (x1 - x0) * i / 4);
+  for (const v of xTicks) {
+    c.fillText(o.xFmt(v), Math.min(Math.max(X(v), m.l + 18), w - m.r - 18), h - m.b + 6);
+  }
+  // phase bands
+  (o.bands || []).forEach((b, i) => {
+    const a = Math.max(X(b.t0), m.l), z = Math.min(X(b.t1), w - m.r);
+    if (z <= a) return;
+    c.fillStyle = i % 2 ? "rgba(128,128,128,.10)" : "rgba(128,128,128,.03)"; c.fillRect(a, m.t, z - a, ph);
+    c.fillStyle = mute; c.textAlign = "center"; c.textBaseline = "top";
+    if (z - a > 12) c.fillText(String(i + 1), (a + z) / 2, m.t + 2);
+  });
+  if (o.bars) {
+    c.fillStyle = o.color || COLORS[0];
+    o.bars.forEach(b => { const a = X(b[0]), z = X(b[1]), y = Y(Math.max(b[2], o.logY ? y0 : 0)); c.fillRect(a + .5, y, Math.max(z - a - 1, 1), m.t + ph - y); });
+    if (hx != null) {
+      const v = x0 + (hx - m.l) / pw * (x1 - x0);
+      const b = o.bars.find(b => v >= b[0] && v < b[1]);
+      if (b) tip(c, w, hx, m, [`${o.xFmt(b[0])} – ${o.xFmt(b[1])}`, `${b[2]} sample${b[2] === 1 ? "" : "s"}`]);
+    }
+    return;
+  }
+  o.lines.forEach(l => {
+    c.strokeStyle = l.color; c.lineWidth = 2; c.beginPath();
+    l.pts.forEach((p, i) => {
+      const x = X(p[0]), y = Y(p[1]);
+      if (i === 0) c.moveTo(x, y); else { if (l.step) c.lineTo(x, c.__y); c.lineTo(x, y); }
+      c.__y = y;
+    });
+    c.stroke();
+    if (l.dots) { c.fillStyle = l.color; l.pts.forEach(p => { c.beginPath(); c.arc(X(p[0]), Y(p[1]), 3, 0, 7); c.fill(); }); }
+  });
+  if (hx != null && hx >= m.l && hx <= w - m.r) {
+    const v = lx(x0) + (hx - m.l) / pw * (lx(x1) - lx(x0)), xv = o.logX ? 10 ** v : v;
+    c.strokeStyle = fg; c.lineWidth = 1; c.beginPath(); c.moveTo(hx, m.t); c.lineTo(hx, m.t + ph); c.stroke();
+    const rows = [o.xFmt(xv)];
+    o.lines.forEach(l => {
+      let best = l.pts[0]; for (const p of l.pts) if (Math.abs(p[0] - xv) < Math.abs(best[0] - xv)) best = p;
+      rows.push(`${l.name}: ${o.yFmt(best[1])}`);
+      c.fillStyle = l.color; c.beginPath(); c.arc(X(best[0]), Y(best[1]), 4, 0, 7); c.fill();
+    });
+    tip(c, w, hx, m, rows);
+  }
+}
+function tip(c, w, hx, m, rows) {
+  c.font = "12px system-ui"; const tw = Math.max(...rows.map(r => c.measureText(r).width)) + 16, th = rows.length * 16 + 8;
+  let x = hx + 10; if (x + tw > w - 4) x = hx - tw - 10; x = Math.max(x, 4);
+  c.fillStyle = css("--card"); c.strokeStyle = css("--line"); c.lineWidth = 1;
+  c.beginPath(); c.roundRect(x, m.t + 14, tw, th, 6); c.fill(); c.stroke();
+  c.fillStyle = css("--fg"); c.textAlign = "left"; c.textBaseline = "top";
+  rows.forEach((r, i) => c.fillText(r, x + 8, m.t + 18 + i * 16));
+}
+const legend = (el, items) => $(el).innerHTML = items.map(([n, c]) => `<span><i style="background:${c}"></i>${esc(n)}</span>`).join("");
+const table = (el, head, rows) => {
+  $(el).innerHTML = "<thead><tr>" + head.map((h, i) => `<th data-i="${i}">${h}</th>`).join("") + "</tr></thead><tbody>" +
+    rows.map(r => "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody>";
+};
+
+/* ---------- header, KPIs, insights ---------- */
+const when = new Date(D.meta.generated_unix * 1000).toLocaleString();
+$("meta").textContent = `${D.meta.os}/${D.meta.arch} · ${D.meta.cpus} CPUs · epoch tick ${D.meta.epoch_ms} ms · generated ${when}`;
+const sc = n => (D.scalars.find(s => s.name.startsWith(n)) || { value: 0 }).value;
+const rt = S("roundtrip").st, kill = S("kill").st, spawn = S("spawn").st;
+const dur = S("resp_during").st, bef = S("resp_before").st, aft = S("resp_after").st;
+const kpis = [
+  ["Exchange p50", fmtUs(rt.p50), `p99 ${fmtUs(rt.p99)}`],
+  ["Per-hop latency (est.)", fmtUs(rt.p50 / 8), "p50 / 8 routed hops"],
+  ["Kill runaway p50", fmtUs(kill.p50), `max ${fmtUs(kill.max)}`],
+  ["Spawn p50", fmtUs(spawn.p50), "read+compile+instantiate"],
+  ["Throughput", fmtNum(sc("Messages / second")) + " msg/s", fmtNum(sc("Exchanges / second")) + " exchanges/s"],
+  ["Peak RSS", fmtKb(D.process.peak_rss_kb), `${D.process.threads} threads at end`],
+  ["Total CPU time", (D.process.cpu_ms / 1000).toFixed(2) + " s", `over ${(D.process.wall_ms / 1000).toFixed(1)} s wall`],
+];
+$("kpis").innerHTML = kpis.map(k => `<div class="kpi"><span>${k[0]}</span><b>${k[1]}</b><span>${k[2]}</span></div>`).join("");
+const ratio = dur.p50 / bef.p50;
+const hang = D.modules.find(m => m.id === "hang");
+$("insights").innerHTML = [
+  `A full 8-message ping-pong exchange takes <b>${fmtUs(rt.p50)}</b> at the median (<b>${fmtUs(rt.p99)}</b> p99), roughly ${fmtUs(rt.p50 / 8)} per routed hop including the Wasm call.`,
+  `Peers stay responsive while a module spins in an infinite loop: median exchange latency is ${fmtUs(dur.p50)} during the hang vs ${fmtUs(bef.p50)} before (<b>${ratio.toFixed(2)}×</b>, ${ratio <= 1.5 ? "no meaningful slowdown" : "some slowdown"}), and ${fmtUs(aft.p50)} after the kill.`,
+  `A runaway module is preempted in <b>${fmtUs(kill.p50)}</b> (p50) / ${fmtUs(kill.max)} (max), far below the 2 s requirement.`,
+  hang ? `The last <code>hang</code> instance burned ${fmtUs(hang.busy_us)} of guest time before being killed and held ${fmtBytes(hang.peak_memory_bytes)} of linear memory.` : "",
+  `Process peak RSS was ${fmtKb(D.process.peak_rss_kb)}; sandboxed guests use ${D.modules.map(m => `${m.id} ${fmtBytes(m.peak_memory_bytes)}`).join(", ")} of linear memory.`,
+].filter(Boolean).map(t => `<li>${t}</li>`).join("");
+
+/* ---------- latency explorer ---------- */
+let cur = "roundtrip", view = "hist";
+const groups = [...new Set(D.series.map(s => s.group))];
+$("seriesChips").innerHTML = D.series.map(s => `<button class="chip" data-id="${s.id}" aria-pressed="${s.id === cur}">${esc(s.title)}</button>`).join("");
+$("viewTabs").innerHTML = [["hist", "Histogram"], ["seq", "Sequence"], ["cdf", "CDF"]].map(([v, t]) => `<button class="tab" data-v="${v}" aria-pressed="${v === view}">${t}</button>`).join(" ");
+const unitFmt = v => fmtUs(v);
+const redrawLat = chart($("latCanvas"), (c, w, h, hx) => {
+  const s = S(cur), log = $("logScale").checked;
+  if (view === "hist") {
+    const n = +$("bins").value, st = s.st, lo = st.min, hi = st.max === st.min ? st.min + 1 : st.max, bw = (hi - lo) / n;
+    const bars = Array.from({ length: n }, (_, i) => [lo + i * bw, lo + (i + 1) * bw, 0]);
+    st.sorted.forEach(v => bars[Math.min(Math.floor((v - lo) / bw), n - 1)][2]++);
+    plot(c, w, h, hx, { bars, xFmt: unitFmt, yFmt: v => Math.round(v), logY: log });
+  } else if (view === "seq") {
+    plot(c, w, h, hx, { lines: [{ name: "latency", color: COLORS[0], pts: s.samples_us.map((v, i) => [i + 1, v]) }], xFmt: v => "#" + Math.round(v), yFmt: unitFmt, logY: log });
+  } else {
+    plot(c, w, h, hx, { lines: [{ name: "CDF", color: COLORS[0], pts: s.st.sorted.map((v, i) => [v, (i + 1) / s.st.n * 100]) }], xFmt: unitFmt, yFmt: v => v.toFixed(0) + "%", logX: log });
+  }
+});
+function drawStats() {
+  $("seriesDesc").textContent = S(cur).description;
+  $("binsLabel").style.display = view === "hist" ? "" : "none";
+  table("statsTable", ["Series", "n", "min", "mean", "p50", "p90", "p95", "p99", "max", "σ"],
+    D.series.map(s => { const t = s.st; return [`<b style="color:${s.id === cur ? "var(--acc)" : "inherit"}">${esc(s.title)}</b>`, t.n, ...["min", "mean", "p50", "p90", "p95", "p99", "max", "sd"].map(k => fmtUs(t[k]))]; }));
+}
+$("seriesChips").onclick = e => { const b = e.target.closest("button"); if (!b) return; cur = b.dataset.id; document.querySelectorAll("#seriesChips .chip").forEach(x => x.setAttribute("aria-pressed", x === b)); drawStats(); redrawLat(); };
+$("viewTabs").onclick = e => { const b = e.target.closest("button"); if (!b) return; view = b.dataset.v; document.querySelectorAll("#viewTabs .tab").forEach(x => x.setAttribute("aria-pressed", x === b)); drawStats(); redrawLat(); };
+$("logScale").onchange = $("bins").oninput = () => redrawLat();
+drawStats();
+
+/* ---------- compare ---------- */
+const respIds = [["resp_before", "Before hang", COLORS[1]], ["resp_during", "During hang", COLORS[4]], ["resp_after", "After kill", COLORS[0]]];
+chart($("respCanvas"), (c, w, h, hx) => plot(c, w, h, hx, {
+  lines: respIds.map(([id, name, color]) => ({ name, color, pts: S(id).st.sorted.map((v, i) => [v, (i + 1) / S(id).st.n * 100]) })),
+  xFmt: unitFmt, yFmt: v => v.toFixed(0) + "%", logX: true
+}));
+legend("respLegend", respIds.map(([, n, c]) => [n, c]));
+const sizes = [["payload_16", 16], ["payload_1k", 1024], ["payload_16k", 16384], ["payload_256k", 262144]];
+chart($("payloadCanvas"), (c, w, h, hx) => plot(c, w, h, hx, {
+  lines: [["p50", COLORS[1]], ["p99", COLORS[4]]].map(([k, color]) => ({ name: k, color, dots: true, pts: sizes.map(([id, b]) => [b, S(id).st[k]]) })),
+  xFmt: fmtBytes, xTicks: sizes.map(s => s[1]), yFmt: unitFmt, logX: true, logY: true
+}));
+legend("payloadLegend", [["p50", COLORS[1]], ["p99", COLORS[4]]]);
+
+/* ---------- resources over time ---------- */
+const T = D.timeline, t0 = T.length ? T[0].t : 0;
+const bands = D.phases.map((p, i) => ({ name: p.name, t0: (p.t - t0) / 1000, t1: ((D.phases[i + 1] ? D.phases[i + 1].t : T[T.length - 1].t) - t0) / 1000 }));
+const modIds = [...new Set(T.flatMap(s => Object.keys(s.mods)))];
+const modColor = id => COLORS[(modIds.indexOf(id) + 1) % COLORS.length];
+function rates(get) { // per-sample CPU % from a monotonic counter
+  return T.slice(1).map((s, i) => { const dt = s.t - T[i].t; return dt > 0 ? [(s.t - t0) / 1000, Math.max(get(s) - get(T[i]), 0) / dt * 100] : null; }).filter(Boolean);
+}
+const resViews = {
+  cpu: { label: "Process CPU %", lines: () => [{ name: "process", color: COLORS[0], pts: rates(s => s.cpu_ms) }], yFmt: v => v.toFixed(0) + "%" },
+  mcpu: { label: "Module CPU %", lines: () => modIds.map(id => ({ name: id, color: modColor(id), pts: rates(s => s.mods[id] ? s.mods[id][0] / 1000 : 0) })), yFmt: v => v.toFixed(0) + "%" },
+  rss: { label: "Process RSS", lines: () => [{ name: "RSS", color: COLORS[2], pts: T.map(s => [(s.t - t0) / 1000, s.rss_kb * 1024]) }], yFmt: fmtBytes },
+  mmem: { label: "Module memory", lines: () => modIds.map(id => ({ name: id, color: modColor(id), pts: T.map(s => [(s.t - t0) / 1000, s.mods[id] ? s.mods[id][1] : 0]) })), yFmt: fmtBytes },
+  thr: { label: "Threads", lines: () => [{ name: "threads", color: COLORS[3], pts: T.map(s => [(s.t - t0) / 1000, s.threads]) }], yFmt: v => Math.round(v) },
+};
+let resView = "cpu";
+$("resTabs").innerHTML = Object.entries(resViews).map(([k, v]) => `<button class="tab" data-v="${k}" aria-pressed="${k === resView}">${v.label}</button>`).join("");
+const redrawRes = chart($("resCanvas"), (c, w, h, hx) => {
+  const v = resViews[resView], lines = v.lines();
+  plot(c, w, h, hx, { lines, bands, xFmt: x => x.toFixed(1) + "s", yFmt: v.yFmt });
+  legend("resLegend", lines.map(l => [l.name, l.color]));
+});
+$("resTabs").onclick = e => { const b = e.target.closest("button"); if (!b) return; resView = b.dataset.v; document.querySelectorAll("#resTabs .tab").forEach(x => x.setAttribute("aria-pressed", x === b)); redrawRes(); };
+$("phaseLegend").innerHTML = "Phases: " + bands.map((b, i) => `<b>${i + 1}</b> ${esc(b.name)}`).join(" · ");
+table("phaseTable", ["#", "Phase", "Duration", "Process CPU", "Avg RSS", "Max RSS"], bands.map((b, i) => {
+  const at = x => (x - t0) / 1000;
+  const a = T.filter(s => at(s.t) >= b.t0 && at(s.t) <= b.t1);
+  // bracket the phase with the nearest samples outside it so short phases still get a CPU figure
+  const lo = [...T].reverse().find(s => at(s.t) <= b.t0) || T[0], hi = T.find(s => at(s.t) >= b.t1) || T[T.length - 1];
+  if (!a.length || hi.t - lo.t < 100) return [i + 1, esc(b.name), (b.t1 - b.t0).toFixed(2) + " s", "–", "–", "–"];
+  const cpu = (hi.cpu_ms - lo.cpu_ms) / (hi.t - lo.t) * 100;
+  return [i + 1, esc(b.name), (b.t1 - b.t0).toFixed(2) + " s", cpu.toFixed(0) + "%", fmtKb(a.reduce((x, s) => x + s.rss_kb, 0) / a.length), fmtKb(Math.max(...a.map(s => s.rss_kb)))];
+}));
+
+/* ---------- module + raw tables ---------- */
+table("modTable", ["Module", "State", "Wasm size", "Memory", "Peak memory", "Busy", "Received", "Sent", "Busy / msg"],
+  D.modules.map(m => [`<b>${esc(m.id)}</b>`, `<span class="pill ${m.state}">${m.state}</span>`, fmtBytes(m.wasm_bytes), fmtBytes(m.memory_bytes), fmtBytes(m.peak_memory_bytes), fmtUs(m.busy_us), m.received, m.sent, m.received ? fmtUs(m.busy_us / m.received) : "–"]));
+table("allTable", ["Measurement", "Value"], [
+  ...D.scalars.map(s => [esc(s.name), `${fmtNum(s.value)} ${esc(s.unit)}`]),
+  ["Process peak RSS", fmtKb(D.process.peak_rss_kb)], ["Process final RSS", fmtKb(D.process.rss_kb)], ["Process CPU time", D.process.cpu_ms + " ms"],
+  ...D.series.map(s => [`${esc(s.title)} (p50 / p99)`, `${fmtUs(s.st.p50)} / ${fmtUs(s.st.p99)}`]),
+]);
+$("dl").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(D, null, 1)], { type: "application/json" })); a.download = "wasm-host-report.json"; a.click(); };
+</script>
+</body>
+</html>
