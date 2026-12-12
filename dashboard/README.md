@@ -20,6 +20,11 @@ loss counts are recorded before normal frame deduplication. Stale views remain v
 the stream is live. `/api/state` is a one-time initial-connection fallback, not a
 polling loop. Pausing the view never pauses a run or stops telemetry collection.
 
+Frames land in `TelemetryStore` (outside React). Each section uses `useSlice` with
+its own refresh interval from the *Refresh & sampling* panel (persisted in
+`localStorage`) and re-renders only when its selected slice changed. Charts merge
+data-only updates and downsample with min/max buckets (`downsample.ts`).
+
 Charts support metric/guest filters, bounded time windows, zoom, and up to three
 elapsed-time-aligned retained runs. Historical queries are explicit and capped at
 10,000 samples. JSON/CSV links export retained data, not browser traffic buffers.

@@ -62,6 +62,8 @@ struct RunConfig {
     message_trace_enabled: bool,
     exchange_interval_ms: u64,
     sample_interval_ms: u64,
+    #[serde(default = "default_traffic_batch_ms")]
+    traffic_batch_ms: u64,
     auto_stop_minutes: u64,
     memory_mib: usize,
     max_table_elements: usize,
@@ -81,6 +83,7 @@ impl Default for RunConfig {
             message_trace_enabled: false,
             exchange_interval_ms: 100,
             sample_interval_ms: 1000,
+            traffic_batch_ms: default_traffic_batch_ms(),
             auto_stop_minutes: 0,
             memory_mib: 64,
             max_table_elements: 10_000,
@@ -119,10 +122,7 @@ impl RunConfig {
             (10..=5000).contains(&self.exchange_interval_ms),
             "exchange_interval_ms must be between 10 and 5000"
         );
-        ensure!(
-            (50..=10_000).contains(&self.sample_interval_ms),
-            "sample_interval_ms must be between 50 and 10000"
-        );
+        validate_sampling(self.sample_interval_ms, self.traffic_batch_ms)?;
         ensure!(
             self.auto_stop_minutes <= 1440,
             "auto_stop_minutes must be between 0 and 1440"
@@ -145,6 +145,22 @@ impl RunConfig {
         );
         Ok(())
     }
+}
+
+fn validate_sampling(sample_interval_ms: u64, traffic_batch_ms: u64) -> Result<()> {
+    ensure!(
+        (50..=10_000).contains(&sample_interval_ms),
+        "sample_interval_ms must be between 50 and 10000"
+    );
+    ensure!(
+        (50..=1000).contains(&traffic_batch_ms),
+        "traffic_batch_ms must be between 50 and 1000"
+    );
+    Ok(())
+}
+
+fn default_traffic_batch_ms() -> u64 {
+    50
 }
 
 fn default_module_count() -> usize {
@@ -285,8 +301,15 @@ struct AppState {
     data_dir: PathBuf,
     current: Arc<Mutex<Option<RunRecord>>>,
     control: Arc<Mutex<Option<mpsc::Sender<RunCommand>>>>,
+    sampling: Arc<Mutex<Option<tokio::sync::watch::Sender<SamplingRates>>>>,
     history: Arc<Mutex<History>>,
     stream: Arc<StreamHub>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+struct SamplingRates {
+    sample_interval_ms: u64,
+    traffic_batch_ms: u64,
 }
 
 enum RunCommand {
@@ -354,6 +377,7 @@ async fn main() -> Result<()> {
         data_dir,
         current: Arc::new(Mutex::new(None)),
         control: Arc::new(Mutex::new(None)),
+        sampling: Arc::new(Mutex::new(None)),
         history: Arc::new(Mutex::new(history)),
         stream: Arc::new(StreamHub::new()),
     };
@@ -382,6 +406,7 @@ async fn main() -> Result<()> {
         )
         .route("/api/start", post(start_run))
         .route("/api/stop", post(stop_run))
+        .route("/api/sampling", post(update_sampling))
         .route("/api/guests/{module_id}/kill", post(kill_guest))
         .fallback_service(tower_http::services::ServeDir::new(asset_dir))
         .with_state(state);
@@ -496,7 +521,11 @@ async fn start_run(
             let mut control = worker_state.control.lock().await;
             control.take();
         }
+        worker_state.sampling.lock().await.take();
         let mut current = worker_state.current.lock().await;
+        if let Some(latest) = current.as_ref().filter(|run| run.id == finished.id) {
+            finished.config = latest.config.clone();
+        }
         *current = Some(finished.clone());
         update_run(&worker_state.history, finished).await;
         if let Err(error) = persist_runs(&worker_state.data_dir, &worker_state.history).await {
@@ -537,6 +566,49 @@ async fn stop_run(State(state): State<AppState>) -> Result<Json<RunRecord>, ApiE
         error: "the active run has already stopped".into(),
     })?;
     run.status = "stopping".into();
+    *current = Some(run.clone());
+    update_run(&state.history, run.clone()).await;
+    persist_runs(&state.data_dir, &state.history)
+        .await
+        .map_err(internal_api_error)?;
+    drop(current);
+    dashboard_support::publish_run(&state)
+        .await
+        .map_err(internal_api_error)?;
+    Ok(Json(run))
+}
+
+async fn update_sampling(
+    State(state): State<AppState>,
+    Json(rates): Json<SamplingRates>,
+) -> Result<Json<RunRecord>, ApiError> {
+    validate_sampling(rates.sample_interval_ms, rates.traffic_batch_ms).map_err(|error| {
+        ApiError {
+            status: StatusCode::BAD_REQUEST,
+            error: format!("{error:#}"),
+        }
+    })?;
+    let mut current = state.current.lock().await;
+    let Some(mut run) = current.clone().filter(|run| run.status == "running") else {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            error: "there is no active run".into(),
+        });
+    };
+    let sent = state
+        .sampling
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|sender| sender.send(rates).is_ok());
+    if !sent {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            error: "the active run is not accepting sampling changes".into(),
+        });
+    }
+    run.config.sample_interval_ms = rates.sample_interval_ms;
+    run.config.traffic_batch_ms = rates.traffic_batch_ms;
     *current = Some(run.clone());
     update_run(&state.history, run.clone()).await;
     persist_runs(&state.data_dir, &state.history)
@@ -836,7 +908,8 @@ async fn run_workload(
         ..Default::default()
     }));
     let mut collector =
-        dashboard_support::collect(state.clone(), run.clone(), supervisor.clone(), work.clone());
+        dashboard_support::collect(state.clone(), run.clone(), supervisor.clone(), work.clone())
+            .await;
     let mut exchange_timer =
         tokio::time::interval(Duration::from_millis(config.exchange_interval_ms));
     exchange_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1568,6 +1641,11 @@ mod tests {
         config.sample_interval_ms = 49;
         assert!(config.validate().is_err());
         config.sample_interval_ms = 1000;
+        config.traffic_batch_ms = 49;
+        assert!(config.validate().is_err());
+        config.traffic_batch_ms = 1001;
+        assert!(config.validate().is_err());
+        config.traffic_batch_ms = 50;
         config.round_trips = 0;
         assert!(config.validate().is_err());
         config.round_trips = 1001;

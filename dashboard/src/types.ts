@@ -8,6 +8,7 @@ export interface RunConfig {
   message_trace_enabled: boolean;
   exchange_interval_ms: number;
   sample_interval_ms: number;
+  traffic_batch_ms?: number;
   auto_stop_minutes: number;
   memory_mib: number;
   max_table_elements: number;
@@ -17,7 +18,7 @@ export interface RunConfig {
 export const defaultConfig: RunConfig = {
   module_count: 3, payload_bytes: 256, payload_format: 'bytes', round_trips: 3,
   health_check_interval_secs: 5, max_restarts_per_guest: 3, message_trace_enabled: false,
-  exchange_interval_ms: 100, sample_interval_ms: 1000, auto_stop_minutes: 0,
+  exchange_interval_ms: 100, sample_interval_ms: 1000, traffic_batch_ms: 50, auto_stop_minutes: 0,
   memory_mib: 64, max_table_elements: 10000, epoch_interval_ms: 10, call_timeout_ms: 5000,
 };
 export interface RunRecord {

@@ -60,6 +60,22 @@ connections and disconnects stalled clients. Choose a sample interval between 50
 (default 1,000 ms) to trade detail for lower overhead. Sampling runs independently of exchanges and
 recovery; the requested interval is not a hard-real-time guarantee. Live views retain up to 2,000
 samples, while history queries expose up to 10,000 retained samples within the existing byte budgets.
+
+**Sampling vs. redraw.** Server sampling controls how much data is produced and retained; browser
+redraw rates only control painting. While a run is active, the *Refresh & sampling* panel retunes its
+metric sample interval (50-10,000 ms) and routing-traffic batch interval (50-1,000 ms) without a
+restart via `POST /api/sampling` with `{"sample_interval_ms": 250, "traffic_batch_ms": 100}`
+(400 on invalid values, 409 without an active run). The run record keeps the latest values.
+
+WebSocket frames are buffered outside React. Each section (live pulse KPIs, communication graph,
+metric charts, batch histogram, routing events, guest and run tables) pulls that buffer on its own
+timer and repaints only when its own data changed, so a 50 ms stream never forces 20 repaints per
+second. Choose 100 ms-5 s per section (or *Paused* to hold one section), apply one rate to all
+sections, or reset defaults (pulse 500 ms, graph 250 ms, charts 1 s, histogram 2 s, events 1 s,
+tables 2 s). Settings are saved in browser `localStorage`. Charts apply data-only updates with
+update animation disabled below 1 s, keep zoom state, and downsample to 1,200 points per series with
+min/max buckets that preserve spikes and gaps. The panel also shows incoming frame and event rates.
+
 Host CPU and resident-memory readings use Linux `/proc`; those process metrics report zero when
 running directly on a non-Linux host.
 
@@ -71,7 +87,8 @@ The separately labeled demo mode explains configuration, starts, forwarding, com
 checks, and recovery without claiming its synthetic events are real telemetry.
 
 Routing observations contain metadata only and do not enable payload tracing. The observer retains
-at most 1,024 queued events, sends at most 128 observations per 50 ms frame, and reports overflow.
+at most 1,024 queued events, sends at most 128 observations per traffic frame (every 50 ms by
+default, configurable per run), and reports overflow.
 Routing totals remain available even when individual observations are dropped. Browser inspection
 and animation are bounded too; loss/suppression indicators make high-volume limits visible.
 Completed-batch percentiles use the most recent 2,048 actual batch measurements, not repeated
@@ -96,7 +113,8 @@ Dashboard and router checks: `cargo test -p host --bin dashboard --lib`.
 | Payload format | Plain bytes or JSON | JSON mode sends an exact-size `{"data":"..."}` payload |
 | Trips per module | 1-1000 (default 3) | Each module originates one signal per trip; each signal visits every other module once and returns to its origin |
 | Exchange interval | 10-5000 ms | Delay between workload exchanges |
-| Sample interval | 50-10,000 ms (default 1,000) | Requested frequency of independently collected resource/throughput samples |
+| Sample interval | 50-10,000 ms (default 1,000) | Requested frequency of independently collected resource/throughput samples; adjustable live |
+| Traffic batch interval | 50-1,000 ms (default 50) | How often routing observations are flushed to the WebSocket; adjustable live |
 | Auto-stop | 0-1440 minutes | `0` runs until Stop is pressed |
 | Guest memory cap | 1-1024 MiB | Wasmtime linear-memory limit per guest |
 | Table element cap | 1-100,000 | Maximum elements per Wasm table |

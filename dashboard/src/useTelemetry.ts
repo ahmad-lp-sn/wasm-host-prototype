@@ -1,5 +1,5 @@
-import { useEffect, useReducer, useState } from 'react';
-import { initialStore, reducer } from './store';
+import { useEffect, useState } from 'react';
+import { TelemetryStore } from './telemetryStore';
 import type { Envelope, Snapshot } from './types';
 
 export async function readJson<T>(response: Response): Promise<T> {
@@ -11,7 +11,8 @@ export async function readJson<T>(response: Response): Promise<T> {
   return value;
 }
 export function useTelemetry() {
-  const [state, dispatch] = useReducer(reducer, initialStore);
+  const [store] = useState(() => new TelemetryStore());
+  const dispatch = store.dispatch.bind(store);
   const [connection, setConnection] = useState('Connecting');
   const [error, setError] = useState('');
   useEffect(() => {
@@ -74,6 +75,6 @@ export function useTelemetry() {
     };
     connect();
     return () => { disposed = true; clearTimeout(timer); abort.abort(); socket?.close(); };
-  }, []);
-  return { state, connection, error };
+  }, [store]);
+  return { store, connection, error };
 }

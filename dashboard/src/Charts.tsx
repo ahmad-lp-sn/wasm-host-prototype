@@ -1,9 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import * as echarts from 'echarts/core';
 import { LineChart, BarChart } from 'echarts/charts';
 import { GridComponent, TooltipComponent, LegendComponent, DataZoomComponent } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { counterRate } from './store';
+import { downsampleMinMax, type Point } from './downsample';
 import type { Batch, MetricSample, RunRecord } from './types';
 
 echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, CanvasRenderer]);
@@ -47,9 +48,17 @@ function value(metric: Metric, sample: MetricSample, previous: MetricSample | un
   }
 }
 export interface ChartRun { run: RunRecord; samples: MetricSample[] }
-function CanvasChart({ option, label }: { option: echarts.EChartsCoreOption; label: string }) {
+export const MAX_CHART_POINTS = 1200;
+type Series = Record<string, unknown> & { id: string };
+/**
+ * Owns one ECharts instance. Structural options (axes, legend, zoom) are applied only when `base`
+ * changes; data refreshes merge series by id, so zoom state survives and nothing re-initialises.
+ */
+function CanvasChart({ base, series, label, animate }: { base: echarts.EChartsCoreOption; series: Series[]; label: string; animate: boolean }) {
   const element = useRef<HTMLDivElement>(null);
   const instance = useRef<echarts.ECharts | undefined>(undefined);
+  const latestSeries = useRef(series);
+  latestSeries.current = series;
   useEffect(() => {
     const chart = echarts.init(element.current!, undefined, { renderer: 'canvas', devicePixelRatio: window.devicePixelRatio || 1 });
     instance.current = chart;
@@ -57,55 +66,73 @@ function CanvasChart({ option, label }: { option: echarts.EChartsCoreOption; lab
     observer.observe(element.current!);
     return () => { observer.disconnect(); chart.dispose(); instance.current = undefined; };
   }, []);
-  useEffect(() => { instance.current?.setOption(option, { replaceMerge: ['series'], lazyUpdate: true }); }, [option]);
+  useEffect(() => {
+    instance.current?.setOption({
+      ...base, animation: animate, animationDuration: animate ? 300 : 0, animationDurationUpdate: animate ? 200 : 0,
+      series: latestSeries.current,
+    }, { notMerge: true });
+  }, [base, animate]);
+  useEffect(() => { instance.current?.setOption({ series }, { replaceMerge: ['series'], silent: true }); }, [series]);
   return <div className="chart" ref={element} role="img" aria-label={label} />;
 }
-export function MetricChart({ metric, runs, moduleId, windowMs, reduced }: {
-  metric: Metric; runs: ChartRun[]; moduleId: string; windowMs: number; reduced: boolean;
+export function metricPoints(metric: Metric, run: RunRecord, samples: MetricSample[], moduleId: string, windowMs: number): Point[] {
+  const cutoff = windowMs ? (samples.at(-1)?.timestamp_ms ?? 0) - windowMs : -Infinity;
+  let first = samples.findIndex(s => s.timestamp_ms >= cutoff);
+  if (first < 0) first = samples.length;
+  const points: Point[] = [];
+  for (let i = first; i < samples.length; i++) {
+    points.push([Math.max(0, (samples[i].timestamp_ms - run.started_at_ms) / 1000), value(metric, samples[i], samples[i - 1], moduleId)]);
+  }
+  return downsampleMinMax(points, MAX_CHART_POINTS);
+}
+export const MetricChart = memo(function MetricChart({ metric, runs, moduleId, windowMs, reduced, refreshMs }: {
+  metric: Metric; runs: ChartRun[]; moduleId: string; windowMs: number; reduced: boolean; refreshMs: number;
 }) {
   const meta = metrics[metric];
-  const series = runs.map(({ run, samples }, index) => {
-    const cutoff = windowMs ? (samples.at(-1)?.timestamp_ms ?? 0) - windowMs : 0;
-    return {
-      name: runs.length === 1 ? meta.label : run.id, type: 'line', showSymbol: false,
-      connectNulls: false, sampling: 'lttb', lineStyle: { width: 2 },
-      itemStyle: { color: index === 0 ? meta.color : ['#efc880', '#5de4be'][index - 1] },
-      areaStyle: runs.length === 1 ? { opacity: 0.055 } : undefined,
-      data: samples.map((s, i) => [Math.max(0, (s.timestamp_ms - run.started_at_ms) / 1000), value(metric, s, samples[i - 1], moduleId)])
-        .filter((_, i) => samples[i].timestamp_ms >= cutoff),
-    };
-  });
-  const option: echarts.EChartsCoreOption = {
-    animation: !reduced, animationDurationUpdate: 100, textStyle: { color: '#9ba9bc', fontFamily: 'system-ui' },
-    grid: { left: 60, right: 24, top: runs.length > 1 ? 45 : 25, bottom: 68 },
+  const compare = runs.length > 1;
+  const series = useMemo(() => runs.map(({ run, samples }, index): Series => ({
+    id: `${metric}:${run.id}`, name: compare ? run.id : meta.label, type: 'line', showSymbol: false,
+    connectNulls: false, lineStyle: { width: 2 },
+    itemStyle: { color: index === 0 ? meta.color : ['#efc880', '#5de4be'][index - 1] },
+    areaStyle: compare ? undefined : { opacity: 0.055 },
+    data: metricPoints(metric, run, samples, moduleId, windowMs),
+  })), [runs, metric, moduleId, windowMs, compare, meta]);
+  const base = useMemo((): echarts.EChartsCoreOption => ({
+    textStyle: { color: '#9ba9bc', fontFamily: 'system-ui' },
+    grid: { left: 60, right: 24, top: compare ? 45 : 25, bottom: 68 },
     tooltip: { trigger: 'axis', confine: true },
-    legend: { show: runs.length > 1, textStyle: { color: '#b5c2d6' } },
+    legend: { show: compare, textStyle: { color: '#b5c2d6' } },
     xAxis: { type: 'value', name: 'elapsed s', axisLine: { lineStyle: { color: '#344155' } }, splitLine: { show: false } },
-    yAxis: { type: 'value', name: meta.unit, splitLine: { lineStyle: { color: '#253040' } } },
-    dataZoom: [{ type: 'inside' }, { type: 'slider', height: 18, bottom: 10, borderColor: '#344155' }],
-    series,
-  };
-  return <section className="panel chart-panel"><h3>{meta.label}<span>{meta.unit}</span></h3>
-    <CanvasChart option={option} label={`${meta.label}, ${meta.unit}, aligned elapsed seconds. Use mouse wheel to zoom.`} />
+    yAxis: { type: 'value', name: meta.unit, scale: true, splitLine: { lineStyle: { color: '#253040' } } },
+    dataZoom: [{ type: 'inside', filterMode: 'none' }, { type: 'slider', height: 18, bottom: 10, borderColor: '#344155', filterMode: 'none' }],
+  }), [compare, meta]);
+  const points = series.reduce((n, s) => n + (s.data as Point[]).length, 0);
+  return <section className="panel chart-panel"><h3>{meta.label}<span>{meta.unit} · {points} pts</span></h3>
+    <CanvasChart base={base} series={series} animate={!reduced && refreshMs >= 1000} label={`${meta.label}, ${meta.unit}, aligned elapsed seconds. Use mouse wheel to zoom.`} />
     {runs.every(r => r.samples.length === 0) && <p className="hint">Waiting for retained telemetry.</p>}
     {metric === 'routing' && runs.some(r => r.samples.some(s => s.routing == null)) && <p className="hint">Routing observations are unavailable for older samples without saved instrumentation. Missing values are gaps, not zero failures.</p>}
   </section>;
-}
-export function BatchChart({ batches, windowMs, reduced }: { batches: Batch[]; windowMs: number; reduced: boolean }) {
-  const cutoff = windowMs ? (batches.at(-1)?.timestamp_ms ?? 0) - windowMs : 0;
-  const values = batches.filter(b => b.timestamp_ms >= cutoff).map(b => b.latency_us / 1000).sort((a, b) => a - b);
-  const max = values.at(-1) || 1;
-  const bins = Array.from({ length: 12 }, () => 0);
-  values.forEach(v => bins[Math.min(11, Math.floor(v / max * 12))]++);
+});
+const BINS = 12;
+export const BatchChart = memo(function BatchChart({ batches, windowMs, reduced, refreshMs }: { batches: Batch[]; windowMs: number; reduced: boolean; refreshMs: number }) {
+  const { values, bins, max } = useMemo(() => {
+    const cutoff = windowMs ? (batches.at(-1)?.timestamp_ms ?? 0) - windowMs : 0;
+    const values = batches.filter(b => b.timestamp_ms >= cutoff).map(b => b.latency_us / 1000).sort((a, b) => a - b);
+    const max = values.at(-1) || 1;
+    const bins = Array.from({ length: BINS }, () => 0);
+    values.forEach(v => bins[Math.min(BINS - 1, Math.floor(v / max * BINS))]++);
+    return { values, bins, max };
+  }, [batches, windowMs]);
+  const series = useMemo((): Series[] => [{ id: 'bins', type: 'bar', data: bins, itemStyle: { color: '#9eacff', borderRadius: [3, 3, 0, 0] } }], [bins]);
+  const base = useMemo((): echarts.EChartsCoreOption => ({
+    grid: { left: 42, right: 20, top: 22, bottom: 45 },
+    tooltip: { trigger: 'axis', confine: true },
+    xAxis: { type: 'category', name: 'ms', data: bins.map((_, i) => `${(i * max / BINS).toFixed(1)}–${((i + 1) * max / BINS).toFixed(1)}`), axisLabel: { color: '#9ba9bc', rotate: 30 } },
+    yAxis: { type: 'value', minInterval: 1, axisLabel: { color: '#9ba9bc' }, splitLine: { lineStyle: { color: '#253040' } } },
+  }), [bins, max]);
   const percentile = (p: number) => values.length ? values[Math.ceil(values.length * p) - 1].toFixed(2) : '—';
   return <section className="panel chart-panel"><h3>Completed-batch distribution<span>Live only · {values.length} measurements</span></h3>
-    <CanvasChart label="Histogram of actual completed batch durations, milliseconds" option={{
-      animation: !reduced, grid: { left: 42, right: 20, top: 22, bottom: 45 },
-      tooltip: { trigger: 'axis', confine: true },
-      xAxis: { type: 'category', name: 'ms', data: bins.map((_, i) => `${(i * max / 12).toFixed(1)}–${((i + 1) * max / 12).toFixed(1)}`), axisLabel: { color: '#9ba9bc', rotate: 30 } },
-      yAxis: { type: 'value', minInterval: 1, axisLabel: { color: '#9ba9bc' }, splitLine: { lineStyle: { color: '#253040' } } },
-      series: [{ type: 'bar', data: bins, itemStyle: { color: '#9eacff', borderRadius: [3, 3, 0, 0] } }],
-    }} />
+    <CanvasChart label="Histogram of actual completed batch durations, milliseconds" base={base} series={series} animate={!reduced && refreshMs >= 1000} />
     <p className="hint">p50 {percentile(.5)} · p95 {percentile(.95)} · p99 {percentile(.99)} ms. Latest 2,000 received batches, within selected time window. Not hop/trip latency.</p>
   </section>;
-}
+});

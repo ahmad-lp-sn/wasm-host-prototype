@@ -424,13 +424,18 @@ pub(super) async fn update_recovery(
     work.restarts.clone_from(restarts);
 }
 
-pub(super) fn collect(
+pub(super) async fn collect(
     state: AppState,
     run: RunRecord,
     supervisor: Arc<Supervisor>,
     work: Arc<Mutex<WorkMetrics>>,
 ) -> Collector {
     let (stop, mut stopped) = oneshot::channel();
+    let (rates_tx, mut rates) = tokio::sync::watch::channel(SamplingRates {
+        sample_interval_ms: run.config.sample_interval_ms,
+        traffic_batch_ms: run.config.traffic_batch_ms,
+    });
+    *state.sampling.lock().await = Some(rates_tx);
     let (mut traffic, counters) = supervisor.router().observe(1024);
     let task = tokio::spawn(async move {
         struct ObservationGuard(Arc<Supervisor>);
@@ -440,11 +445,14 @@ pub(super) fn collect(
             }
         }
         let _guard = ObservationGuard(supervisor.clone());
-        let mut sampling =
-            tokio::time::interval(Duration::from_millis(run.config.sample_interval_ms));
-        sampling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut traffic_timer = tokio::time::interval(Duration::from_millis(50));
-        traffic_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let timer = |ms: u64| {
+            let mut timer = tokio::time::interval(Duration::from_millis(ms));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer
+        };
+        let mut sampling = timer(run.config.sample_interval_ms);
+        let mut traffic_timer = timer(run.config.traffic_batch_ms);
+        let mut rates_open = true;
         let mut previous = Instant::now();
         let mut previous_cpu = process_stats().1;
         let mut previous_exchanges = 0;
@@ -453,6 +461,20 @@ pub(super) fn collect(
             tokio::select! {
                 biased;
                 _ = &mut stopped => break,
+                changed = rates.changed(), if rates_open => {
+                    if changed.is_err() {
+                        rates_open = false;
+                        continue;
+                    }
+                    let next = *rates.borrow_and_update();
+                    if sampling.period() != Duration::from_millis(next.sample_interval_ms) {
+                        sampling = timer(next.sample_interval_ms);
+                        sampling.reset();
+                    }
+                    if traffic_timer.period() != Duration::from_millis(next.traffic_batch_ms) {
+                        traffic_timer = timer(next.traffic_batch_ms);
+                    }
+                }
                 _ = sampling.tick() => {
                     let (rss_kb, cpu_ms, threads) = process_stats();
                     let work = work.lock().await;
@@ -559,6 +581,7 @@ mod tests {
             data_dir,
             current: Arc::new(Mutex::new(None)),
             control: Arc::new(Mutex::new(None)),
+            sampling: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new(History::default())),
             stream: Arc::new(StreamHub::new()),
         }
@@ -645,7 +668,7 @@ mod tests {
             Sandbox::new(SandboxConfig::default()).unwrap(),
         ));
         let work = Arc::new(Mutex::new(WorkMetrics::default()));
-        let collector = collect(state.clone(), run(), supervisor.clone(), work);
+        let collector = collect(state.clone(), run(), supervisor.clone(), work).await;
         // Represents an exchange/recovery awaiting guest responses without updating workload counters.
         tokio::time::sleep(Duration::from_millis(280)).await;
         let before = state.history.lock().await.telemetry.samples.len();
@@ -659,6 +682,91 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(state.history.lock().await.telemetry.samples.len(), finished);
         supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn collector_applies_live_sampling_changes() {
+        let data = crate::tests::TestData::new().await;
+        let state = state(data.0.clone());
+        let supervisor = Arc::new(Supervisor::new(
+            Sandbox::new(SandboxConfig::default()).unwrap(),
+        ));
+        let work = Arc::new(Mutex::new(WorkMetrics::default()));
+        let mut record = run();
+        record.config.sample_interval_ms = 10_000;
+        let collector = collect(state.clone(), record, supervisor.clone(), work).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = state.history.lock().await.telemetry.samples.len();
+        assert_eq!(before, 1, "only the immediate first tick at 10 s sampling");
+        state
+            .sampling
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .send(SamplingRates {
+                sample_interval_ms: 50,
+                traffic_batch_ms: 200,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(330)).await;
+        let after = state.history.lock().await.telemetry.samples.len();
+        assert!(
+            after >= before + 4,
+            "retuned sampler only produced {after} samples"
+        );
+        collector.finish().await.unwrap();
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sampling_endpoint_validates_and_requires_active_run() {
+        let data = crate::tests::TestData::new().await;
+        let state = state(data.0.clone());
+        let invalid = update_sampling(
+            State(state.clone()),
+            Json(SamplingRates {
+                sample_interval_ms: 49,
+                traffic_batch_ms: 50,
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+        let valid = SamplingRates {
+            sample_interval_ms: 250,
+            traffic_batch_ms: 100,
+        };
+        let idle = update_sampling(State(state.clone()), Json(valid))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(idle.status, StatusCode::CONFLICT);
+        let record = run();
+        *state.current.lock().await = Some(record.clone());
+        push_run(&state.history, record).await;
+        let (sender, receiver) = tokio::sync::watch::channel(valid);
+        *state.sampling.lock().await = Some(sender);
+        let updated = update_sampling(State(state.clone()), Json(valid))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(updated.0.config.sample_interval_ms, 250);
+        assert_eq!(updated.0.config.traffic_batch_ms, 100);
+        assert_eq!(*receiver.borrow(), valid);
+        assert_eq!(
+            state
+                .history
+                .lock()
+                .await
+                .runs
+                .back()
+                .unwrap()
+                .config
+                .traffic_batch_ms,
+            100
+        );
     }
 
     #[tokio::test]

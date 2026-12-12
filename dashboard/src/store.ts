@@ -59,7 +59,15 @@ export function reducer(state: Store, action: Action): Store {
     };
   }
   if (message.data.run_id !== state.current_run?.id) return next;
-  if (message.type === 'sample') return { ...next, samples: boundedSamples([...state.samples, message.data], message.data.run_id) };
+  if (message.type === 'sample') {
+    const last = state.samples.at(-1);
+    const ordered = !last || (last.run_id === message.data.run_id && last.timestamp_ms < message.data.timestamp_ms);
+    return {
+      ...next, samples: ordered
+        ? [...state.samples, message.data].slice(-SAMPLE_LIMIT)
+        : boundedSamples([...state.samples, message.data], message.data.run_id),
+    };
+  }
   if (message.type === 'batch') return { ...next, batches: [...state.batches, message.data].slice(-2000) };
   const events = [...state.events, ...message.data.events];
   return {

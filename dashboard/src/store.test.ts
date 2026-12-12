@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { boundedSamples, counterRate, demoReducer, EVENT_LIMIT, HISTORY_SAMPLE_LIMIT, initialStore, reducer, SAMPLE_LIMIT } from './store';
+import { TelemetryStore, shallowEqual } from './telemetryStore';
+import { downsampleMinMax, type Point } from './downsample';
+import { defaultRefresh, parseRefresh } from './refresh';
 import { defaultConfig, type Envelope, type MetricSample, type RunRecord, type RoutingObservation } from './types';
 
 const run: RunRecord = { id: 'one', status: 'running', config: defaultConfig, started_at_ms: 1000, stopped_at_ms: null, error: null };
@@ -97,5 +100,59 @@ describe('rates and illustrative demo', () => {
     expect(demoReducer(demo, 'toggle')).toEqual({ step: 1, playing: false });
     expect(demoReducer({ step: 5, playing: false }, 'step').step).toBe(0);
     expect(telemetry).toEqual(send());
+  });
+});
+describe('isolated section refresh support', () => {
+  it('only bumps the store version when the authoritative state changes and counts frames', () => {
+    const store = new TelemetryStore();
+    store.dispatch({ type: 'message', message: snapshot() });
+    const version = store.version;
+    store.dispatch({ type: 'message', message: { version: 1, sequence: 9, type: 'sample', data: sample(2000) } });
+    expect(store.version).toBe(version);
+    expect(store.frames.sample).toBe(1);
+    store.dispatch({ type: 'message', message: { version: 1, sequence: 11, type: 'sample', data: sample(2000) } });
+    expect(store.version).toBe(version + 1);
+  });
+  it('keeps unchanged slices referentially stable so other sections skip repainting', () => {
+    const state = send();
+    const next = send(state, { version: 1, sequence: 11, type: 'sample', data: sample(2000) });
+    expect(next.events).toBe(state.events);
+    expect(next.batches).toBe(state.batches);
+    expect(shallowEqual({ a: state.events, b: 1 }, { a: next.events, b: 1 })).toBe(true);
+    expect(shallowEqual({ a: state.samples }, { a: next.samples })).toBe(false);
+  });
+  it('orders late samples while appending in-order samples', () => {
+    let state = send(send(), { version: 1, sequence: 11, type: 'sample', data: sample(3000) });
+    state = send(state, { version: 1, sequence: 12, type: 'sample', data: sample(2000) });
+    expect(state.samples.map(s => s.timestamp_ms)).toEqual([1000, 2000, 3000]);
+  });
+  it('downsamples to a bounded size while preserving spikes and gaps', () => {
+    const points: Point[] = Array.from({ length: 10000 }, (_, i) => [i, i === 4321 ? 999 : i === 7000 ? null : 1]);
+    const reduced = downsampleMinMax(points, 1000);
+    expect(reduced.length).toBeLessThanOrEqual(1500);
+    expect(reduced.some(([, y]) => y === 999)).toBe(true);
+    expect(reduced.some(([, y]) => y === null)).toBe(true);
+    expect(reduced.map(([x]) => x)).toEqual([...reduced.map(([x]) => x)].sort((a, b) => a - b));
+    expect(downsampleMinMax(points.slice(0, 10), 1000)).toHaveLength(10);
+  });
+  it('never exceeds the point budget and never draws across gaps', () => {
+    const noisy: Point[] = Array.from({ length: 50000 }, (_, i) => [i, i % 7 === 3 ? null : Math.sin(i) * 100]);
+    for (const budget of [1200, 1000, 37]) {
+      const reduced = downsampleMinMax(noisy, budget);
+      expect(reduced.length).toBeLessThanOrEqual(budget);
+      for (let k = 1; k < reduced.length; k++) {
+        const [ax, ay] = reduced[k - 1], [bx, by] = reduced[k];
+        if (ay == null || by == null) continue;
+        expect(noisy.slice(ax + 1, bx).some(([, y]) => y == null)).toBe(false);
+      }
+    }
+    const dense: Point[] = Array.from({ length: 1201 }, (_, i) => [i, i % 2]);
+    expect(downsampleMinMax(dense, 1200).length).toBeLessThanOrEqual(1200);
+  });
+  it('restores only valid persisted refresh rates', () => {
+    expect(parseRefresh(null)).toEqual(defaultRefresh);
+    expect(parseRefresh('not json')).toEqual(defaultRefresh);
+    const parsed = parseRefresh(JSON.stringify({ charts: 5000, graph: 7, events: 0, unknown: 100 }));
+    expect(parsed).toEqual({ ...defaultRefresh, charts: 5000, events: 0 });
   });
 });
